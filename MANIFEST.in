@@ -1,0 +1,4 @@
+include requirements.txt LICENSE README.md STRUCTURE.md SECURITY.md CHANGELOG.md
+include docs/VALIDATION.md docs/assets/event-window.png
+include tests/conftest.py tests/check_distribution.py tests/check_archives.py
+include scripts/fetch_rpc.py scripts/fetch_subgraph.py scripts/liquidity_animator.py scripts/render_example.py

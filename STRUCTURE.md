@@ -1,123 +1,48 @@
-# Project Structure
+# Project and run layout
 
-This document describes the professional organization of the `univ3_fetcher` codebase.
+## Entry points
 
-## Directory Structure
+| Command | Implementation | Input |
+| --- | --- | --- |
+| `univ3 demo`, `univ3 init` | `univ3_fetcher/cli.py` | Bundled sample or public templates |
+| `univ3-fetch-rpc` | `core/harvesters/rpc_harvester.py` | Ethereum logs and historical pool state |
+| `univ3-fetch-subgraph` | `core/harvesters/subgraph_harvester.py` | Subgraph events plus Ethereum state and receipts |
+| `univ3-liquidity` | `core/liquidity/animator.py` | Sampled snapshots, online or local |
+| `univ3-streamlit` | `ui/streamlit_app.py` | Local browser interface |
 
-```
-Univ3_fetcher/
-├── univ3_fetcher/          # Main package
-│   ├── __init__.py         # Package initialization and exports
-│   ├── core/               # Core functionality
-│   │   ├── __init__.py
-│   │   ├── utils.py        # Utility functions and pool metadata
-│   │   ├── harvesters/     # Data harvesting modules
-│   │   │   ├── __init__.py
-│   │   │   ├── subgraph_harvester.py  # Subgraph-first harvester
-│   │   │   └── rpc_harvester.py       # RPC-only harvester (legacy)
-│   │   └── liquidity/      # Liquidity analysis
-│   │       ├── __init__.py
-│   │       └── animator.py  # Liquidity profile GIF generator
-│   ├── ui/                 # User interface components
-│   │   ├── __init__.py
-│   │   └── streamlit_app.py  # Streamlit web interface
-│   └── config/             # Configuration management
-│       ├── __init__.py
-│       └── default_configs/  # Default configuration templates
-│           ├── data_fetch_config.yml
-│           └── liquidity_config.yml
-├── scripts/                # CLI entry point scripts
-│   ├── fetch_subgraph.py
-│   ├── fetch_rpc.py
-│   └── liquidity_animator.py
-├── data/                   # User data (gitignored)
-├── downloads/              # Download outputs (gitignored)
-├── runs/                   # Liquidity animation outputs (gitignored)
-├── setup.py                # Package installation configuration
-├── requirements.txt        # Python dependencies
-├── README.md               # Project documentation
-└── .gitignore              # Git ignore rules
-```
+`core/` and `ui/` are inside `univ3_fetcher/`. `core/providers.py` handles environment settings. `core/event_store.py` owns Parquet serialization and read-back. `core/utils.py` also contains legacy analysis and cache utilities; they are not the reader for new event files.
 
-## Package Organization
+## Configuration and recovery
 
-### Core Package (`univ3_fetcher.core`)
+The installed download and animation commands use `--config PATH` first, then `DATA_FETCH_CONFIG_PATH` or `LIQUIDITY_CONFIG_PATH`, then `data_fetch_config.yml` or `liquidity_config.yml` in the current directory. Relative output paths resolve from the working directory; the animator resolves relative `csv_ticks` and `csv_pools` paths from the configuration file's directory. Start with `univ3 init events` or `univ3 init liquidity`; do not edit the installed templates.
 
-- **`utils.py`**: Shared utility functions, pool metadata, and helper functions
-- **`harvesters/`**: Data fetching implementations
-  - `subgraph_harvester.py`: Primary harvester using The Graph subgraph
-  - `rpc_harvester.py`: Legacy RPC-only harvester
-- **`liquidity/`**: Liquidity analysis and visualization
-  - `animator.py`: Generates animated GIFs of liquidity profiles
+Use the same directory and settings after interruption. Keep event chunks together with their checkpoint. If a checkpoint is incompatible, retain the previous run and start elsewhere. Both harvesters use the same default merged filename. The animator reuses per-pool snapshots under `runs/`; choose a fresh `out_dir` to isolate sources or preserve a previous animation.
 
-### UI Package (`univ3_fetcher.ui`)
+## Animation from local files
 
-- **`streamlit_app.py`**: Complete Streamlit web interface with tabs for:
-  - Data fetching configuration and execution
-  - Liquidity visualization setup
+Set `use_subgraph: false` in `liquidity_config.yml`. Supply two comma-separated value (CSV) files with headers. These are tick and pool snapshots, not the event download.
 
-### Configuration (`univ3_fetcher.config`)
+| Setting | Required columns | Cardinality within the selected window |
+| --- | --- | --- |
+| `csv_ticks` | `t,block,tickIdx,liquidityNet` | One row per `(t, block, tickIdx)` |
+| `csv_pools` | `t,block,tick,liquidity` | One row per `(t, block)` |
 
-- Default configuration templates for:
-  - Data fetching (`data_fetch_config.yml`)
-  - Liquidity visualization (`liquidity_config.yml`)
+Use integer Unix seconds for `t`, decimal integers without separators for amounts, and signed `liquidityNet`. Both files must cover exactly the same `(t, block)` pairs in `[start_ts, end_ts)`. Missing liquidity is not zero. Include all initialized ticks across the intended profile. For unrecognized token pairs, set integer `decimals0` and `decimals1` in the file and run the command-line animator. It does not infer a scale from the magnitude of the data.
 
-## Usage
+## Development checks
 
-### As a Package
-
-```python
-from univ3_fetcher.core.utils import POOL_METADATA, sqrtPriceX96_to_price
-from univ3_fetcher.core.harvesters.subgraph_harvester import run_harvester
-```
-
-### CLI Entry Points
-
-1. **Subgraph Harvester**:
-   ```bash
-   python scripts/fetch_subgraph.py
-   # or
-   python -m univ3_fetcher.core.harvesters.subgraph_harvester
-   ```
-
-2. **RPC Harvester** (legacy):
-   ```bash
-   python scripts/fetch_rpc.py
-   ```
-
-3. **Liquidity Animator**:
-   ```bash
-   python scripts/liquidity_animator.py
-   ```
-
-4. **Streamlit UI**:
-   ```bash
-   streamlit run univ3_fetcher/ui/streamlit_app.py
-   ```
-
-### Installation
+Use a fresh Python 3.11 environment in the source directory with no provider credentials. These checks do not require blockchain requests. Start with an empty `dist/` or a fresh source copy.
 
 ```bash
-pip install -e .
+python -m pip install build pytest ruff setuptools
+ruff check univ3_fetcher scripts tests setup.py
+python -m build
+python tests/check_archives.py dist
+python -m pip install dist/*.whl
+python -m pip check
+python -m pytest -q tests
+python scripts/render_example.py
 ```
 
-This installs the package in editable mode and makes CLI entry points available.
-
-## Import Paths
-
-All imports use absolute paths from the `univ3_fetcher` package:
-
-- `from univ3_fetcher.core.utils import ...`
-- `from univ3_fetcher.core.harvesters.subgraph_harvester import ...`
-- `from univ3_fetcher.core.liquidity.animator import ...`
-- `from univ3_fetcher.ui.streamlit_app import ...`
-
-## Configuration Files
-
-Configuration files can be placed at the repository root or specified via environment variables:
-
-- `DATA_FETCH_CONFIG_PATH`: Path to data fetch configuration
-- `LIQUIDITY_CONFIG_PATH`: Path to liquidity visualization configuration
-
-Default templates are available in `univ3_fetcher/config/default_configs/`.
+Run `python /absolute/path/to/tests/check_distribution.py` from outside the checkout to check the installed wheel instead of the source tree. Then try `univ3 demo` in an empty directory. The automated workflow in `.github/workflows/tests.yml` checks the source distribution, wheel and installed commands. The [validation notes](docs/VALIDATION.md) distinguish offline tests from the historical provider comparisons.
 

@@ -9,5 +9,5 @@ def subgraph_main():
 
 
 def rpc_main():
-    from runpy import run_module
-    run_module(__name__ + ".rpc_harvester", run_name="__main__")
+    from .rpc_harvester import main
+    return main()

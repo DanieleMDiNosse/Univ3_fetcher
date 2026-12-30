@@ -1,0 +1,35 @@
+name: Package and test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install build pytest ruff setuptools
+      - run: ruff check univ3_fetcher scripts tests setup.py
+      - run: python -m build
+      - run: python tests/check_archives.py dist
+      - run: python -m pip install dist/*.whl
+      - run: python -m pip check
+      - name: Check installed package outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir package-smoke && cd package-smoke
+          python "$GITHUB_WORKSPACE/tests/check_distribution.py"
+          univ3 --version
+          univ3 demo
+          univ3 init
+          univ3 init liquidity
+          univ3-fetch-rpc --help
+          univ3-fetch-subgraph --help
+          univ3-liquidity --help
+      - run: python -m pytest -q tests

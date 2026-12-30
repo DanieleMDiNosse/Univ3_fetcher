@@ -1,25 +1,4 @@
-#!/usr/bin/env python3
-"""
-Generate an animated GIF of Uniswap v3 liquidity profile (price-space on X) with
-progress bars and resumable checkpoints.
-
-Fixes in this patch
--------------------
-- Robust parsing of liquidityNet as Python big-int (no string concatenation in cumsum).
-- Safe big-int cumsum; float conversion is clipped for plotting.
-- Keeps previous: progress bars, checkpoints/resume, RPC-based block resolution, GraphQL retries.
-
-Requirements
-------------
-pip install requests pandas numpy matplotlib pillow tqdm pyarrow
-
-Env vars (recommended)
-----------------------
-export SUBGRAPH="<YOUR_SUBGRAPH_URL>"
-export ETH_RPC_URL="<YOUR_RPC_URL>"  # or Infura/your node
-export POOL_ID="0x..."  # optional, overrides default pool below
-export OUT_DIR="runs"   # optional base dir for checkpoints/runs
-"""
+"""Build Uniswap v3 liquidity profiles from tick snapshots or a local CSV pair."""
 
 from __future__ import annotations
 
@@ -41,6 +20,7 @@ from matplotlib.animation import FuncAnimation, PillowWriter
 import yaml
 from requests.adapters import HTTPAdapter
 
+from univ3_fetcher.core.providers import gateway_headers
 from univ3_fetcher.core.utils import POOL_METADATA, find_pair_name, token_decimals_for_pair
 
 
@@ -66,7 +46,7 @@ def load_run_config() -> Dict[str, Any]:
     Load configuration from YAML. No defaults are applied — the file must exist
     and contain all required keys.
     """
-    cfg_path = pathlib.Path(LIQUIDITY_CONFIG_PATH)
+    cfg_path = pathlib.Path(os.getenv("LIQUIDITY_CONFIG_PATH", LIQUIDITY_CONFIG_PATH))
     if not cfg_path.exists():
         raise FileNotFoundError(
             f"Config file not found: {cfg_path}. Set LIQUIDITY_CONFIG_PATH or create the file."
@@ -91,7 +71,13 @@ def load_run_config() -> Dict[str, Any]:
     }
     if "use_subgraph" not in loaded:
         raise KeyError("Missing required config key: use_subgraph")
-    use_subgraph_flag = bool(loaded["use_subgraph"])
+    if not isinstance(loaded["use_subgraph"], bool):
+        raise ValueError("use_subgraph must be a YAML boolean")
+    use_subgraph_flag = loaded["use_subgraph"]
+    if use_subgraph_flag and not loaded.get("eth_rpc_url"):
+        loaded["eth_rpc_url"] = os.environ.get("ETH_RPC_URL", "").strip()
+        if not loaded["eth_rpc_url"]:
+            raise ValueError("Set ETH_RPC_URL or eth_rpc_url for online snapshots")
     mode_required = {"subgraph", "eth_rpc_url"} if use_subgraph_flag else {"csv_ticks", "csv_pools"}
     required_keys = base_required | mode_required
 
@@ -134,6 +120,12 @@ def load_run_config() -> Dict[str, Any]:
         cfg["tick_window"] = int(cfg["tick_window"])
     cfg["save_liquidity_gross"] = bool(cfg["save_liquidity_gross"])
 
+    for key in ("step_seconds", "anim_fps", "rpc_retries", "concurrent_blocks", "tick_pagination_page"):
+        if cfg[key] <= 0:
+            raise ValueError(f"{key} must be positive")
+    if cfg["tick_window"] is not None and cfg["tick_window"] < 0:
+        raise ValueError("tick_window must be nonnegative")
+
     # Normalize CSV paths if in CSV mode: resolve relative to config file directory
     if not cfg["use_subgraph"]:
         cfg_dir = cfg_path.parent.resolve()
@@ -146,66 +138,76 @@ def load_run_config() -> Dict[str, Any]:
                 raise FileNotFoundError(f"CSV path not found for {key}: {p}")
     return cfg
 
-RUN_CONFIG = load_run_config()
+def _configure() -> None:
+    """Resolve run settings only when invoked, not on package import."""
+    global RUN_CONFIG, POOL_ID, USE_SUBGRAPH, SUBGRAPH, ETH_RPC_URL
+    global START_TIMESTAMP, END_TIMESTAMP, STEP_SECONDS, CSV_TICKS, CSV_POOLS
+    global XLOG, PRICE_MIN, PRICE_MAX, MAX_TICKS_PER_SNAPSHOT, ANIM_FPS
+    global OUT_GIF, TITLE_PREFIX, GRAPHQL_DELAY_SEC, OUT_DIR, RUN_NAME
+    global RUN_DIR, TICKS_DIR, MANIFEST_PATH, META_PATH, AVG_BLOCK_TIME_SEC
+    global RPC_RETRIES, RPC_BACKOFF_BASE, CONCURRENT_BLOCKS, TICK_PAGE_SIZE, USE_CURSOR_PAGINATION
+    global TICK_WINDOW, SAVE_LIQUIDITY_GROSS
 
-# Uniswap v3 pool address (lowercase, no checksum). Default: USDC/WETH 5 bps (0x88e6…)
-POOL_ID = str(RUN_CONFIG["pool_id"]).strip().lower()
+    RUN_CONFIG = load_run_config()
 
-# Choose data source:
-USE_SUBGRAPH = bool(RUN_CONFIG["use_subgraph"])
+    # Uniswap v3 pool address (lowercase, no checksum). Default: USDC/WETH 5 bps (0x88e6…)
+    POOL_ID = str(RUN_CONFIG["pool_id"]).strip().lower()
 
-# GraphQL endpoint for Uniswap v3 subgraph (only when USE_SUBGRAPH=True)
-# Note: load_run_config() validates this is present when USE_SUBGRAPH=True
-SUBGRAPH = RUN_CONFIG.get("subgraph", "")
+    # Choose data source:
+    USE_SUBGRAPH = bool(RUN_CONFIG["use_subgraph"])
 
-# Ethereum mainnet RPC for block-by-timestamp lookups (only when USE_SUBGRAPH=True)
-# Note: load_run_config() validates this is present when USE_SUBGRAPH=True
-ETH_RPC_URL = RUN_CONFIG.get("eth_rpc_url", "")
+    # GraphQL endpoint for Uniswap v3 subgraph (only when USE_SUBGRAPH=True)
+    # Note: load_run_config() validates this is present when USE_SUBGRAPH=True
+    SUBGRAPH = RUN_CONFIG.get("subgraph", "")
 
-# Sampling strategy (UTC)
-START_TIMESTAMP = RUN_CONFIG["start_ts"]   # inclusive
-END_TIMESTAMP   = RUN_CONFIG["end_ts"]     # exclusive
-STEP_SECONDS    = RUN_CONFIG["step_seconds"]  # sample cadence, seconds
+    # Ethereum mainnet RPC for block-by-timestamp lookups (only when USE_SUBGRAPH=True)
+    # Note: load_run_config() validates this is present when USE_SUBGRAPH=True
+    ETH_RPC_URL = RUN_CONFIG.get("eth_rpc_url", "")
 
-# If USE_SUBGRAPH = False, point to CSVs you prepared:
-# - ticks file (long form): columns ['t','block','tickIdx','liquidityNet']
-# - pool state file: columns ['t','block','tick','liquidity']
-CSV_TICKS = RUN_CONFIG.get("csv_ticks", "")
-CSV_POOLS = RUN_CONFIG.get("csv_pools", "")
+    # Sampling strategy (UTC)
+    START_TIMESTAMP = RUN_CONFIG["start_ts"]   # inclusive
+    END_TIMESTAMP   = RUN_CONFIG["end_ts"]     # exclusive
+    STEP_SECONDS    = RUN_CONFIG["step_seconds"]  # sample cadence, seconds
 
-# Plot controls
-XLOG = bool(RUN_CONFIG["xlog"])
-PRICE_MIN = None
-PRICE_MAX = None
-MAX_TICKS_PER_SNAPSHOT = RUN_CONFIG["max_ticks_per_snapshot"]
-ANIM_FPS = RUN_CONFIG["anim_fps"]
-OUT_GIF = RUN_CONFIG["out_gif"]
-TITLE_PREFIX = RUN_CONFIG["title_prefix"]
+    # If USE_SUBGRAPH = False, point to CSVs you prepared:
+    # - ticks file (long form): columns ['t','block','tickIdx','liquidityNet']
+    # - pool state file: columns ['t','block','tick','liquidity']
+    CSV_TICKS = RUN_CONFIG.get("csv_ticks", "")
+    CSV_POOLS = RUN_CONFIG.get("csv_pools", "")
 
-# polite delay between GraphQL calls (helps avoid rate limits)
-GRAPHQL_DELAY_SEC = RUN_CONFIG["graphql_delay_sec"]
+    # Plot controls
+    XLOG = bool(RUN_CONFIG["xlog"])
+    PRICE_MIN = None
+    PRICE_MAX = None
+    MAX_TICKS_PER_SNAPSHOT = RUN_CONFIG["max_ticks_per_snapshot"]
+    ANIM_FPS = RUN_CONFIG["anim_fps"]
+    OUT_GIF = RUN_CONFIG["out_gif"]
+    TITLE_PREFIX = RUN_CONFIG["title_prefix"]
 
-# checkpointing
-OUT_DIR = pathlib.Path(str(RUN_CONFIG["out_dir"])).expanduser()
-# Stable run directory per pool to allow reusing previously fetched snapshots
-# even when the time window changes in the config.
-RUN_NAME = f"pool_{POOL_ID[:6]}"
-RUN_DIR = OUT_DIR / RUN_NAME
-TICKS_DIR = RUN_DIR / "ticks"
-MANIFEST_PATH = RUN_DIR / "manifest.csv"
-META_PATH = RUN_DIR / "meta.json"
+    # polite delay between GraphQL calls (helps avoid rate limits)
+    GRAPHQL_DELAY_SEC = RUN_CONFIG["graphql_delay_sec"]
 
-# Block resolution tuning
-AVG_BLOCK_TIME_SEC = RUN_CONFIG["avg_block_time_sec"]  # heuristic
-RPC_RETRIES = RUN_CONFIG["rpc_retries"]
-RPC_BACKOFF_BASE = RUN_CONFIG["rpc_backoff_base"]  # seconds
+    # checkpointing
+    OUT_DIR = pathlib.Path(str(RUN_CONFIG["out_dir"])).expanduser()
+    # Stable run directory per pool to allow reusing previously fetched snapshots
+    # even when the time window changes in the config.
+    RUN_NAME = f"pool_{POOL_ID}"
+    RUN_DIR = OUT_DIR / RUN_NAME
+    TICKS_DIR = RUN_DIR / "ticks"
+    MANIFEST_PATH = RUN_DIR / "manifest.csv"
+    META_PATH = RUN_DIR / "meta.json"
 
-# Speed knobs (derived)
-CONCURRENT_BLOCKS = int(RUN_CONFIG.get("concurrent_blocks", 6))
-TICK_PAGE_SIZE = int(RUN_CONFIG.get("tick_pagination_page", 1000))
-USE_CURSOR_PAGINATION = bool(RUN_CONFIG.get("use_cursor_pagination", True))
-TICK_WINDOW = RUN_CONFIG.get("tick_window")
-SAVE_LIQUIDITY_GROSS = bool(RUN_CONFIG.get("save_liquidity_gross", False))
+    # Block resolution tuning
+    AVG_BLOCK_TIME_SEC = RUN_CONFIG["avg_block_time_sec"]  # heuristic
+    RPC_RETRIES = RUN_CONFIG["rpc_retries"]
+    RPC_BACKOFF_BASE = RUN_CONFIG["rpc_backoff_base"]  # seconds
+
+    # Speed knobs (derived)
+    CONCURRENT_BLOCKS = int(RUN_CONFIG.get("concurrent_blocks", 6))
+    TICK_PAGE_SIZE = int(RUN_CONFIG.get("tick_pagination_page", 1000))
+    USE_CURSOR_PAGINATION = bool(RUN_CONFIG.get("use_cursor_pagination", True))
+    TICK_WINDOW = RUN_CONFIG.get("tick_window")
+    SAVE_LIQUIDITY_GROSS = bool(RUN_CONFIG.get("save_liquidity_gross", False))
 DEFAULT_TICK_BUFFER = 2000
 
 # ============== HELPERS ==============
@@ -246,20 +248,21 @@ def _graphql(endpoint: str, query: str, variables: Optional[dict] = None,
     payload = {"query": query, "variables": variables or {}}
     for attempt in range(retries):
         try:
-            r = _get_session().post(endpoint, json=payload, timeout=timeout)
+            r = _get_session().post(endpoint, json=payload, timeout=timeout,
+                                    headers=gateway_headers(endpoint), allow_redirects=False)
             r.raise_for_status()
             data = r.json()
             if "errors" in data:
                 if attempt < retries - 1:
                     time.sleep(backoff * (2 ** attempt))
                     continue
-                raise RuntimeError(f"GraphQL error: {data['errors']}")
+                raise RuntimeError("GraphQL returned errors")
             return data["data"]
-        except requests.RequestException as e:
+        except requests.RequestException:
             if attempt < retries - 1:
                 time.sleep(backoff * (2 ** attempt))
                 continue
-            raise e
+            raise RuntimeError("GraphQL transport failure") from None
         finally:
             if GRAPHQL_DELAY_SEC:
                 time.sleep(GRAPHQL_DELAY_SEC)
@@ -282,7 +285,7 @@ def _rpc(method: str, params: list, timeout: float = 45.0) -> Any:
         except Exception as e:
             last_exc = e
             time.sleep(RPC_BACKOFF_BASE * (2 ** attempt))
-    raise RuntimeError(f"RPC failed after {RPC_RETRIES} attempts: {last_exc}")
+    raise RuntimeError(f"RPC failed after {RPC_RETRIES} attempts: {type(last_exc).__name__}") from None
 
 def _get_block_by_number(n: int) -> Dict[str, Any]:
     res = _rpc("eth_getBlockByNumber", [hex(n), False])
@@ -314,17 +317,15 @@ def _first_block_binary(ts: int, lo: int, hi: int) -> int:
 def fetch_block_by_timestamp(ts: int, hint_block: Optional[int] = None,
                              latest_info: Optional[Tuple[int,int]] = None) -> int:
     """
-    Return the first block number with block.timestamp >= ts.
+    Return the last block at or before ts; never sample future state.
     """
     latest_num, latest_ts = latest_info if latest_info else _get_latest_block_number_and_ts()
 
-    if ts <= _get_genesis_timestamp():
-        return 0
-    if ts > latest_ts:
-        return latest_num
+    if ts < _get_genesis_timestamp() or ts > latest_ts:
+        raise ValueError("Timestamp outside available chain history")
 
     # Use a direct binary search without complex heuristics for robustness
-    return _first_block_binary(ts, 0, latest_num)
+    return _first_block_binary(ts + 1, 0, latest_num + 1) - 1
 
 # -------- Uniswap v3 subgraph queries --------
 
@@ -390,10 +391,13 @@ def fetch_ticks_at_block(pool_id: str, block_number: int,
             where_parts.append("tickIdx_lte: $upper")
         where_expr = ", ".join(where_parts)
 
+        bounds = {name: str(value) for name, value in
+                  (("after", after), ("lower", lower), ("upper", upper)) if value is not None}
+        declarations = "".join(f", ${name}: BigInt!" for name in bounds)
         fields = "tickIdx liquidityNet" + (" liquidityGross" if SAVE_LIQUIDITY_GROSS else "")
 
         q = f"""
-        query($pool: String!, $block: Block_height, $n: Int!, $after: BigInt, $lower: BigInt, $upper: BigInt) {{
+        query($pool: String!, $block: Block_height, $n: Int!{declarations}) {{
           ticks(first: $n, orderBy: tickIdx, orderDirection: asc,
                 where: {{ {where_expr} }}, block: $block) {{
             {fields}
@@ -404,9 +408,7 @@ def fetch_ticks_at_block(pool_id: str, block_number: int,
             "pool": pool_id,
             "block": {"number": block_number},
             "n": TICK_PAGE_SIZE,
-            "after": after,
-            "lower": lower,
-            "upper": upper,
+            **bounds,
         }
         data = _graphql(SUBGRAPH, q, vars_)
         chunk = data.get("ticks", [])
@@ -422,7 +424,9 @@ def fetch_ticks_at_block(pool_id: str, block_number: int,
             rows.append(item)
 
         after = int(chunk[-1]["tickIdx"])
-        if len(chunk) < TICK_PAGE_SIZE or (MAX_TICKS_PER_SNAPSHOT and len(rows) > MAX_TICKS_PER_SNAPSHOT):
+        if MAX_TICKS_PER_SNAPSHOT and len(rows) > MAX_TICKS_PER_SNAPSHOT:
+            raise ValueError("Tick limit exceeded; refusing a partial profile")
+        if len(chunk) < TICK_PAGE_SIZE:
             break
 
     if not rows:
@@ -444,38 +448,22 @@ def _fetch_event_timestamps(entity: str, pool_id: str, start_ts: int, end_ts: in
     Fetch timestamps for a specific event type (mints/burns) ordered ascending.
     """
     rows: list[int] = []
-    cursor: Optional[int] = None
-
-    while True:
-        where_parts = ["pool: $pool", "timestamp_gte: $start", "timestamp_lt: $end"]
-        if cursor is not None:
-            where_parts.append("timestamp_gt: $cursor")
-        where_expr = ", ".join(where_parts)
-
+    while start_ts < end_ts:
         q = f"""
-        query($pool: String!, $start: Int!, $end: Int!, $n: Int!, $cursor: Int) {{
+        query($pool: String!, $start: BigInt!, $end: BigInt!, $n: Int!) {{
           {entity}(first: $n, orderBy: timestamp, orderDirection: asc,
-                  where: {{ {where_expr} }}) {{
+                  where: {{pool: $pool, timestamp_gte: $start, timestamp_lt: $end}}) {{
             timestamp
           }}
         }}
         """
-        vars_ = {
-            "pool": pool_id,
-            "start": int(start_ts),
-            "end": int(end_ts),
-            "n": page,
-            "cursor": cursor,
-        }
-        data = _graphql(SUBGRAPH, q, vars_)
-        chunk = data.get(entity, [])
-        if not chunk:
-            break
-        for item in chunk:
-            rows.append(int(item["timestamp"]))
-        cursor = int(chunk[-1]["timestamp"])
+        variables = {"pool": pool_id, "start": str(start_ts), "end": str(end_ts), "n": page}
+        chunk = _graphql(SUBGRAPH, q, variables)[entity]
+        rows.extend(int(item["timestamp"]) for item in chunk)
         if len(chunk) < page:
             break
+        # Only distinct timestamps matter for deciding when to refresh snapshots.
+        start_ts = rows[-1] + 1
     return rows
 
 
@@ -553,37 +541,37 @@ def ticks_to_profile(df_ticks: pd.DataFrame,
                      pool_tick: int,
                      pool_liquidity: int,
                      decimals0: int,
-                     decimals1: int) -> Tuple[np.ndarray, np.ndarray]:
+                     decimals1: int,
+                     bounds: Optional[Tuple[int, int]] = None) -> Tuple[np.ndarray, np.ndarray]:
     """
     Build price edges and active liquidity (L) per interval.
     Returns (price_edges[], L_values[]).
     Uses Python big-ints for accumulation; converts to float (clipped) for plotting.
     """
+    # A bounded query omits lower initialized ticks. Anchor the unknown
+    # baseline at the observed active liquidity, including the current tick.
+    if to_bigint(pool_liquidity) < 0:
+        raise ValueError("Invalid snapshot: negative pool liquidity")
     if df_ticks.empty:
-        return np.array([1.0, 1.0]), np.array([0.0])  # trivial
-
-    # ticks fit int64
-    ticks = df_ticks["tickIdx"].to_numpy(dtype=np.int64)
-
-    # Parse liquidityNet -> big-int object array (ensures no strings)
-    nets_series = df_ticks["liquidityNet"].apply(to_bigint)
-    nets = nets_series.to_numpy(dtype=object)
-
-    # Running liquidity as Python big-ints
-    running = bigint_cumsum(nets)
-
-    # INTERVALS: between tick i and i+1, active liquidity equals running[i]
-    tick_edges = np.concatenate([ticks, [ticks[-1] + 1]])  # right-open each interval
-
-    # Sanity-check vs pool_liquidity at current tick using big-ints
+        lower, upper = bounds or (pool_tick, pool_tick)
+        return (np.array([tick_to_price(t, decimals0, decimals1)
+                          for t in (lower, upper + 1)]),
+                bigint_to_float_clipped([pool_liquidity]))
+    if df_ticks.tickIdx.duplicated().any() or df_ticks.liquidityNet.isna().any():
+        raise ValueError("Invalid snapshot: duplicate tick or missing liquidityNet")
+    ordered = df_ticks.sort_values("tickIdx")
+    ticks = ordered["tickIdx"].to_numpy(dtype=np.int64)
+    running = bigint_cumsum(ordered["liquidityNet"].to_numpy(dtype=object))
     idx = np.searchsorted(ticks, pool_tick, side="right") - 1
-    est_liq = running[idx] if idx >= 0 else 0
-    try:
-        pool_liq_int = to_bigint(pool_liquidity)
-    except Exception:
-        pool_liq_int = int(pool_liquidity)
-    if abs(int(est_liq)) - abs(int(pool_liq_int)) > max(1, int(abs(int(pool_liq_int)) * 0.001)):
-        print(f"[warn] Liquidity mismatch at current tick. estimated={est_liq} pool={pool_liquidity}")
+    baseline = to_bigint(pool_liquidity) - (running[idx] if idx >= 0 else 0)
+    running = running + baseline
+    lower, upper = bounds or (ticks[0], ticks[-1])
+    if lower < ticks[0]:
+        ticks = np.insert(ticks, 0, lower)
+        running = np.insert(running, 0, baseline)
+    if any(value < 0 for value in running):
+        raise ValueError("Invalid snapshot: negative active liquidity")
+    tick_edges = np.append(ticks, upper + 1)
 
     # Map tick edges to price edges: price(token1 per token0) = 1.0001^tick * 10^(dec0-dec1)
     dec_scale = 10 ** (decimals0 - decimals1)
@@ -668,7 +656,7 @@ def _initial_manifest(ts_list: List[int]) -> pd.DataFrame:
     df["block"] = np.nan
     df["status"] = "pending"
     df["pool_tick"] = np.nan
-    df["pool_liquidity"] = np.nan
+    df["pool_liquidity"] = pd.Series(index=df.index, dtype="string")
     df["error"] = ""
     return df
 
@@ -695,7 +683,7 @@ def resolve_blocks_incremental(df: pd.DataFrame) -> pd.DataFrame:
             df.at[ridx, "status"] = "pending"
             df.at[ridx, "error"] = ""
         except Exception as e:
-            df.at[ridx, "error"] = f"block_resolve: {str(e)[:400]}"
+            df.at[ridx, "error"] = f"block_resolve: {type(e).__name__}"
         finally:
             save_manifest(df)
             pbar.update(1)
@@ -719,7 +707,7 @@ def build_or_load_manifest() -> pd.DataFrame:
 
     if MANIFEST_PATH.exists():
         # Load previous work and merge with current target window; reuse completed rows
-        df_prev = pd.read_csv(MANIFEST_PATH)
+        df_prev = pd.read_csv(MANIFEST_PATH, dtype={"pool_liquidity": "string", "error": "string"})
         for col, default in [
             ("block", np.nan),
             ("status", "pending"),
@@ -802,7 +790,7 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                         tick_val = pool.get("tick")
                         df.loc[ridx, "pool_tick"] = int(tick_val) if tick_val is not None else np.nan
                         liq_val = pool.get("liquidity")
-                        df.loc[ridx, "pool_liquidity"] = int(liq_val) if liq_val is not None else np.nan
+                        df.loc[ridx, "pool_liquidity"] = str(int(liq_val)) if liq_val is not None else pd.NA
                         df.loc[ridx, "error"] = ""
                         if meta is None:
                             meta = {
@@ -817,20 +805,20 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                             }
                             save_meta_once(meta)
                 except Exception as e:
-                    df.loc[ridx, "error"] = f"pool_state: {str(e)[:180]}"
+                    df.loc[ridx, "error"] = f"pool_state: {type(e).__name__}"
                 finally:
                     save_manifest(df)
                     pbar_state.update(1)
         pbar_state.close()
 
-    df_state = df[~df["block"].isna() & ~df["pool_tick"].isna()].copy()
+    df_state = df[~df["block"].isna() & df["pool_tick"].notna() & df["pool_liquidity"].notna()].copy()
     if df_state.empty:
         raise RuntimeError(
             "Unable to determine pool ticks for the requested window. "
             f"See manifest at {MANIFEST_PATH} for errors."
         )
 
-    tick_buffer = 10000
+    tick_buffer = TICK_WINDOW or DEFAULT_TICK_BUFFER
     min_tick = int(df_state["pool_tick"].min())
     max_tick = int(df_state["pool_tick"].max())
     global_lower_tick = min_tick - tick_buffer
@@ -838,6 +826,9 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     print(f"Observed tick range over window: [{min_tick}, {max_tick}]")
     print(f"Using global tick bounds: [{global_lower_tick}, {global_upper_tick}] (buffer={tick_buffer})")
 
+    global TICKS_DIR
+    TICKS_DIR = RUN_DIR / "ticks" / f"{global_lower_tick}_{global_upper_tick}_{int(SAVE_LIQUIDITY_GROSS)}"
+    TICKS_DIR.mkdir(parents=True, exist_ok=True)
     df_state_sorted = df_state.sort_values("t")
     event_ts = fetch_mint_burn_timestamps(pool_id, START_TIMESTAMP, END_TIMESTAMP)
     if event_ts:
@@ -916,7 +907,7 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                     df.loc[ridx, "error"] = ""
                 except Exception as e:
                     df.loc[ridx, "status"] = "error"
-                    df.loc[ridx, "error"] = f"tick_fetch: {str(e)[:180]}"
+                    df.loc[ridx, "error"] = f"tick_fetch: {type(e).__name__}"
                 finally:
                     save_manifest(df)
                     pbar_fetch.update(1)
@@ -985,12 +976,12 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                 save_meta_once(meta)
                 print(f"Successfully fetched pool metadata from latest block: {latest_pool['token0']['symbol']}/{latest_pool['token1']['symbol']}")
             except Exception as e:
-                error_details = str(e)
+                error_details = type(e).__name__
                 # Check if there are any error messages in the manifest
                 error_rows = df[df["status"] == "error"]
                 if not error_rows.empty:
                     sample_errors = error_rows["error"].head(3).tolist()
-                    error_details += f"\n\nSample errors from manifest:\n" + "\n".join(f"  - {err[:200]}" for err in sample_errors if err)
+                    error_details += "\n\nSample errors from manifest:\n" + "\n".join(f"  - {err[:200]}" for err in sample_errors if err)
                 raise RuntimeError(
                     f"Could not determine pool metadata (no successful pool fetch).\n\n"
                     f"Error: {error_details}\n\n"
@@ -1002,7 +993,12 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                     f"Check the manifest file at {MANIFEST_PATH} for detailed error messages."
                 )
 
-    return df, meta
+    save_manifest(df)
+    current_meta = {key: meta[key] for key in ("decimals0", "decimals1", "symbol0", "symbol1")}
+    current_meta.update(pool_id=pool_id, start_ts=START_TIMESTAMP, end_ts=END_TIMESTAMP,
+                        step_s=STEP_SECONDS, bounds=(global_lower_tick, global_upper_tick))
+    META_PATH.write_text(json.dumps(current_meta, indent=2), encoding="utf-8")
+    return df, current_meta
 
 def load_snapshots_from_subgraph(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
@@ -1012,6 +1008,8 @@ def load_snapshots_from_subgraph(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, 
     df_manifest, meta = fetch_and_checkpoint(pool_id)
 
     ok = df_manifest[df_manifest["status"] == "done"].copy()
+    if len(ok) != len(df_manifest):
+        raise RuntimeError("Snapshot series incomplete; check manifest and retry.")
     if ok.empty:
         raise RuntimeError("No successful snapshots found. Check manifest errors in run directory.")
 
@@ -1024,7 +1022,7 @@ def load_snapshots_from_subgraph(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, 
         pool_liq = int(row["pool_liquidity"])
         tpath = _ensure_parquet_ticks(blk)
         if not tpath.exists():
-            continue
+            raise FileNotFoundError(tpath)
         # Read ticks; don't force int64 for liquidityNet, parse later
         try:
             ticks_df = pd.read_parquet(tpath)
@@ -1049,7 +1047,7 @@ def load_snapshots_from_subgraph(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, 
 def _csv_meta_from_utils(pool_id: str) -> Dict[str, Any]:
     """
     Derive token metadata for CSV-driven runs using utilities shared across the project.
-    Falls back to the historical defaults if the pool address is unknown.
+    Unknown pools require explicit decimals to avoid silently mispricing them.
     """
     pair_name = find_pair_name(pool_id)
     decimals0, decimals1 = token_decimals_for_pair(pair_name)
@@ -1061,9 +1059,11 @@ def _csv_meta_from_utils(pool_id: str) -> Dict[str, Any]:
         if len(tokens) == 2:
             token_symbols = (tokens[0].upper(), tokens[1].upper())
 
-    # Default to previously hard-coded values when metadata is missing
-    decimals0 = decimals0 if decimals0 is not None else 18
-    decimals1 = decimals1 if decimals1 is not None else 6
+    if decimals0 is None or decimals1 is None:
+        cfg = globals().get("RUN_CONFIG", {})
+        decimals0, decimals1 = cfg.get("decimals0"), cfg.get("decimals1")
+        if any(type(x) is not int or not 0 <= x <= 255 for x in (decimals0, decimals1)):
+            raise ValueError("Unknown CSV token units: configure decimals0 and decimals1")
 
     return {
         "decimals0": decimals0,
@@ -1074,12 +1074,33 @@ def _csv_meta_from_utils(pool_id: str) -> Dict[str, Any]:
         "pair_name": pair_name,
     }
 
-def load_snapshots_from_csv(pool_id: str = POOL_ID) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    ticks = pd.read_csv(CSV_TICKS, dtype={"tickIdx": np.int64})
-    pools = pd.read_csv(CSV_POOLS)
+def _read_snapshot_csv(path, tick_column, liquidity_column):
+    # Never infer floats for quantities that can exceed 64 bits. Validate
+    # timestamp keys before filtering, then only require the selected window.
+    columns = ["t", "block", tick_column, liquidity_column]
+    frame = pd.read_csv(path, dtype="string", usecols=columns)
+    for name in columns:
+        values = frame[name].str.strip()
+        if not values.str.fullmatch(_INT_RE, na=False).all():
+            raise ValueError(f"Expected integer CSV values in {name}")
+        frame[name] = values if name == liquidity_column else values.astype(np.int64)
+        if name == "t":
+            frame = frame[(frame.t >= START_TIMESTAMP) & (frame.t < END_TIMESTAMP)].copy()
+    return frame
+
+
+def load_snapshots_from_csv(pool_id: Optional[str] = None) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    ticks = _read_snapshot_csv(CSV_TICKS, "tickIdx", "liquidityNet")
+    keys = ["t", "block"]
+    pools = _read_snapshot_csv(CSV_POOLS, "tick", "liquidity").set_index(keys, verify_integrity=True)
+    if ticks.duplicated(keys + ["tickIdx"]).any():
+        raise ValueError("Duplicate tick within a CSV snapshot")
+    groups = ticks.groupby(keys)
+    if not groups.size().index.symmetric_difference(pools.index).empty:
+        raise ValueError("Tick and pool snapshots must cover the same (t, block) pairs")
     frames = []
-    for (t, blk), df_grp in ticks.groupby(["t","block"]):
-        state = pools[(pools["t"]==t) & (pools["block"]==blk)].iloc[0]
+    for (t, blk), df_grp in groups:
+        state = pools.loc[(t, blk)]
         frames.append({
             "t": int(t),
             "block": int(blk),
@@ -1087,10 +1108,11 @@ def load_snapshots_from_csv(pool_id: str = POOL_ID) -> Tuple[pd.DataFrame, Dict[
             "pool_liquidity": int(state["liquidity"]),
             "ticks_df": df_grp[["tickIdx","liquidityNet"]].sort_values("tickIdx").reset_index(drop=True)
         })
-    meta = _csv_meta_from_utils(pool_id)
+    meta = _csv_meta_from_utils(pool_id or POOL_ID)
     return pd.DataFrame(frames), meta
 
 def main() -> None:
+    _configure()
     _ensure_dirs()
 
     if USE_SUBGRAPH:
@@ -1099,8 +1121,7 @@ def main() -> None:
         frames_df, meta = load_snapshots_from_csv(POOL_ID)
 
     if frames_df.empty:
-        print("No frames found.")
-        return
+        raise ValueError("No frames found in the selected window.")
 
     # Precompute profiles per frame (with a progress bar)
     profiles = []
@@ -1121,6 +1142,7 @@ def main() -> None:
             pool_liquidity=row["pool_liquidity"],
             decimals0=meta["decimals0"],
             decimals1=meta["decimals1"],
+            bounds=meta.get("bounds"),
         )
         profiles.append((int(row["t"]), int(row["block"]), pe, Lv, spot_price))
         pbar.update(1)
@@ -1167,7 +1189,10 @@ def main() -> None:
     print(f"Rendering GIF to: {out_path}")
     anim = FuncAnimation(fig, update, frames=len(profiles), interval=1000/ANIM_FPS)
     writer = PillowWriter(fps=ANIM_FPS)
-    anim.save(str(out_path), writer=writer)
+    try:
+        anim.save(str(out_path), writer=writer)
+    finally:
+        plt.close(fig)
     print(f"Saved: {out_path}")
 
 if __name__ == "__main__":

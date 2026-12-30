@@ -255,7 +255,16 @@ def token_decimals_for_pair(pair_name: Optional[str]) -> Tuple[Optional[int], Op
 
 def load_pool_events(pool_address: str, manual_path: Optional[Path] = None, data_dir: Path = Path("data")) -> pd.DataFrame:
     pool_address = normalize_address(pool_address)
-    path = Path(manual_path) if manual_path else data_dir / f"{pool_address}.pkl"
+    path = Path(manual_path) if manual_path else data_dir / f"{pool_address}.parquet"
+    if path.suffix == ".parquet" and path.exists():
+        import pyarrow.parquet as pq
+        from univ3_fetcher.core.event_store import read_events
+        if b'univ3' in (pq.read_schema(path).metadata or {}):
+            df = read_events(path, pool=pool_address)
+            df["pool_address"] = pool_address
+            return df
+    if not manual_path and not path.exists():
+        path = data_dir / f"{pool_address}.pkl"
     if path.exists():
         df = read_dataframe(path).copy()
     else:
@@ -281,7 +290,7 @@ def load_pool_mev(pool_address: str, manual_path: Optional[Path], base_dir: Path
 def data_loader(pool_address, reverse_token_order=True, rpc_url=None):
     token0, decimals0, token1, decimals1, fee_rate = get_token_names_and_fee(pool_address, rpc_url=rpc_url, verbose=True)
     print(f'Token0: {token0}, Decimals0: {decimals0}, Token1: {token1}, Decimals1: {decimals1}, Fee: {fee_rate}, Reverse: {reverse_token_order}')
-    paths_processed_data = f'data/{pool_address}/uniswap-v3-{token0}_{token1}_{fee_rate}_processed_.pkl'
+    paths_processed_data = f'data/{pool_address}/uniswap-v3-{token0}_{token1}_{fee_rate}_processed.pkl'
     all_exist = os.path.exists(paths_processed_data)
     if all_exist:
         print('All Uniswap processed data files exist. Loading them...')
@@ -314,8 +323,8 @@ def data_loader(pool_address, reverse_token_order=True, rpc_url=None):
             print(f'Error: {e}')
             print('Skipping senders and receivers loading...')
 
-        all_events['amount0'] = all_events[f'amount0'].astype(float)
-        all_events['amount1'] = all_events[f'amount1'].astype(float)
+        all_events['amount0'] = all_events['amount0'].astype(float)
+        all_events['amount1'] = all_events['amount1'].astype(float)
         all_events['liquidity'] = all_events['liquidity'].astype(float)
         all_events['log_index'] = all_events['log_index'].astype(int)
         all_events['block_number'] = all_events['block_number'].astype(int)
@@ -361,12 +370,10 @@ def data_loader(pool_address, reverse_token_order=True, rpc_url=None):
     return all_events, mints, burns, swaps
 
 def get_token_names_and_fee(pool_address, rpc_url=None, verbose=False):
-    if verbose: print('Fetching token names and fee...')
+    if verbose:
+        print('Fetching token names and fee...')
     # Initialize Web3
-    rpc_url = rpc_url or os.environ.get("ETH_RPC_URL")
-    if not rpc_url:
-        raise ValueError("Provide rpc_url or set ETH_RPC_URL")
-    web3 = Web3(Web3.HTTPProvider(rpc_url))
+    web3 = _rpc_client(rpc_url)
 
     # Convert to checksum address
     pool_address = Web3.to_checksum_address(pool_address)
@@ -444,7 +451,16 @@ def sqrtPriceX96_to_price(sqrtPrice_X96, decimals0, decimals1, reverse=True):
     else:
         return price
     
-def is_contract(address):
+def _rpc_client(rpc_url=None):
+    url = rpc_url or os.environ.get("ETH_RPC_URL")
+    if not url:
+        raise ValueError("Provide rpc_url or set ETH_RPC_URL")
+    return Web3(Web3.HTTPProvider(url))
+
+
+def is_contract(address, web3=None):
+    if web3 is None:
+        web3 = _rpc_client()
     code = web3.eth.get_code(Web3.to_checksum_address(address))
     print(code)
     return code != b''
@@ -639,35 +655,36 @@ def complete_autocorr(data, folder_data, folder_image, max_lag, n_steps_boot_idd
     os.makedirs(folder_data, exist_ok=True)
     os.makedirs(folder_image, exist_ok=True)
 
-    if only_iid:
-        actual_acf, bootstrap_array = bootstrap_iid_autocorr(data, n_steps_boot_idd, max_lag)
+    x = np.asarray(data, dtype=float)
+    if x.ndim != 1 or not 0 < max_lag < len(x) or not np.isfinite(x).all():
+        raise ValueError("Expected a finite series longer than max_lag")
 
-        results = [actual_acf, bootstrap_array]
-        with open(f'{folder_data}/{name}_bootstrap_iid_autocorr.pkl', 'wb') as f:
-            pickle.dump(results, f)
-    else:
-        actual_acf, bootstrap_array = bootstrap_iid_autocorr(data, n_steps_boot_idd, max_lag)
+    def acf(sample):
+        centered = sample - sample.mean()
+        power = centered @ centered
+        if power == 0:
+            return np.full(max_lag + 1, np.nan)
+        return np.array([1.] + [centered[:-k] @ centered[k:] / power for k in range(1, max_lag + 1)])
 
-        with open(f'{folder_data}/{name}_bootstrap_iid_autocorr.pkl', 'wb') as f:
-            pickle.dump(bootstrap_array, f)
-
-        blocks = bootstrap_blocks(data, block_size=block_size, n_bootstrap=n_steps_boot_idd, method='cbb')
-        print('Computing ACF and CI...')
-        actual_acf, block_bootstrapped_acf_array = bootstrap_dependent_autocorr(data, n_steps_boot_block, max_lag, blocks)
-
-        results = [actual_acf, block_bootstrapped_acf_array]
+    actual_acf = acf(x)
+    if not np.isfinite(actual_acf).all():
+        raise ValueError("Autocorrelation is undefined for constant data")
+    bootstrap_array = np.array([acf(np.random.choice(x, size=len(x))) for _ in range(n_steps_boot_idd)])
+    lower_bound_iid, upper_bound_iid = np.nanpercentile(bootstrap_array, [2.5, 97.5], axis=0)
+    with open(f'{folder_data}/{name}_bootstrap_iid_autocorr.pkl', 'wb') as f:
+        pickle.dump([actual_acf, bootstrap_array], f)
+    if not only_iid:
+        blocks = bootstrap_blocks(x, block_size, n_steps_boot_block, method='cbb')
+        samples = np.array([acf(block) for block in blocks])
+        lower_bounds, upper_bounds = np.nanpercentile(samples[:, 1:], [2.5, 97.5], axis=0)
         with open(f'{folder_data}/acf_{name}_{max_lag}_{n_steps_boot_block}.pkl', 'wb') as f:
-            pickle.dump(results, f)
-        
-        lower_bounds, upper_bounds = bca_confint_vectorized(np.array(actual_acf)[1:], np.array(block_bootstrapped_acf_array)[:, 1:], alpha=0.05)
-
-    lower_bound_iid = np.percentile(bootstrap_array, 2.5, axis=0)
-    upper_bound_iid = np.percentile(bootstrap_array, 97.5, axis=0)
+            pickle.dump([actual_acf, samples], f)
 
     plt.figure(figsize=(12, 6))
     plt.plot(range(1, max_lag + 1), actual_acf[1:], label='Empirical ACF', color='blue', alpha=0.7)
-    if not only_iid: plt.fill_between(range(len(actual_acf[1:])), lower_bounds, upper_bounds, color='gray', alpha=0.5, label='95% BCa CI')
-    plt.fill_between(range(len(actual_acf)-1), lower_bound_iid[1:], upper_bound_iid[1:], color='red', alpha=0.5, label='White Noise Region')
+    if not only_iid:
+        plt.fill_between(range(1, max_lag + 1), lower_bounds, upper_bounds, color='gray', alpha=0.5, label='95% block percentile interval')
+    plt.fill_between(range(1, max_lag + 1), lower_bound_iid[1:], upper_bound_iid[1:], color='red', alpha=0.5, label='White Noise Region')
     # plt.plot(np.arange(1, nlags+1), 10**intercept*np.arange(1, nlags+1)**slope, linestyle='--', color='black', label=fr'Power Law Fit, $\beta=${np.abs(slope):.2f}')
     plt.title(f'Autocorrelation of {name}')
     plt.xlabel('Lag')
@@ -684,7 +701,7 @@ def complete_autocorr(data, folder_data, folder_image, max_lag, n_steps_boot_idd
     if only_iid: 
         return actual_acf,  [lower_bound_iid, upper_bound_iid]
     else:
-        actual_acf, [lower_bounds, upper_bounds], [lower_bound_iid, upper_bound_iid]
+        return actual_acf, [lower_bounds, upper_bounds], [lower_bound_iid, upper_bound_iid]
 
 def tick_to_price(tick, decimals0, decimals1, reverse_token_order):
     '''Function to convert tick to price'''
@@ -784,7 +801,9 @@ def transition_probabilities(all_events, shift):
     unconditional_probabilities = event_counts / event_counts.sum()
 
     # Combine into a single DataFrame
-    probabilities = transition_probabilities.copy()
+    labels = ['burn', 'mint', 'swap', 'swap_pct']
+    probabilities = transition_probabilities.reindex(columns=labels, fill_value=0.).reindex(index=labels)
+    unconditional_probabilities = unconditional_probabilities.reindex(labels, fill_value=0.)
     probabilities.loc['Unconditional'] = unconditional_probabilities
 
     return shift, probabilities
@@ -853,7 +872,7 @@ def plot_transition_probabilities(prob_dict, shifts):
     plt.show()
 
 def distribution_events(data, name, window):
-    '''The following function evaluate the mean percentage of events in each interval of length 'window' across all the days in the dataset. Then, it evaluates the 95% confidence interval for these means.
+    r'''The following function evaluate the mean percentage of events in each interval of length 'window' across all the days in the dataset. Then, it evaluates the 95% confidence interval for these means.
 
     Specifically, if $i$ represent the $i$-th interval of lenght window, the corresponding mean is
     $$\bar{x} = \frac{1}{n} \sum_{j=1}^n x_{ij}$$
@@ -961,7 +980,7 @@ def distribution_values(data, amount_column, time_column, name, window):
     plt.errorbar(data_mean.index, data_mean, yerr=confidence_interval, fmt='o', capsize=5, label='Mean with 95% CI', alpha=0.7)
     plt.title(f'Mean daily percentage of {name} per {window}-minute interval')
     plt.xlabel('Time')
-    plt.ylabel(f'Percentage')
+    plt.ylabel('Percentage')
     plt.xticks(rotation=90)
     plt.grid(True)
     plt.tight_layout()
@@ -1212,7 +1231,7 @@ def stationary_block_bootstrap(series, block_size, n_bootstrap):
         i = np.random.randint(0, n)
         while len(sample) < n:
             length = np.random.geometric(1 / block_size)
-            sample.extend(series[i:i+length])
+            sample.extend(np.take(series, np.arange(i, i + min(length, n - len(sample))), mode="wrap"))
             i = np.random.randint(0, n)  # Restart at random position
         samples.append(np.array(sample[:n]))
     return np.array(samples)
@@ -1255,19 +1274,7 @@ def compute_bias_and_variance(data, block_lengths, autocorr_fun, lag):
             continue
 
         # Generate block bootstrap samples
-        num_blocks = n // block_length
-        bootstrap_samples = []
-        for _ in range(1000):  # Perform bootstrap resampling 1000 times
-            sample = []
-            for _ in range(num_blocks):  # Create `num_blocks` blocks
-                start = np.random.randint(0, n - block_length + 1)  # Random valid start index
-                end = start + block_length  # Compute end index
-                sample.append(data[start:end])  # Append the block
-            bootstrap_samples.append(np.concatenate(sample))  # Concatenate blocks for the sample
-
-        # Skip if no valid bootstrap samples were generated
-        if len(bootstrap_samples) == 0:
-            continue
+        bootstrap_samples = moving_block_bootstrap(data, block_length, 1000)
 
         # Compute the bootstrap statistics for the current block length
         bootstrap_stats = [autocorr_fun(sample, lag) for sample in bootstrap_samples]
@@ -1289,22 +1296,16 @@ def compute_bias_and_variance(data, block_lengths, autocorr_fun, lag):
 
 def lahiri_plugin_block_size(data, autocorr_fun, block_lengths, lag, alpha=1):
     """
-    Implements Lahiri's plug-in method for selecting the optimal block size.
-
-    Parameters:
-        data (np.ndarray): The time series or dependent data.
-        statistic_fn (function): Statistic function to compute (e.g., np.mean).
-        block_lengths (list): List of candidate block lengths.
-        alpha (float): Smoothness parameter for bias term.
-
-    Returns:
-        optimal_block_size (float): The estimated optimal block size.
+    Legacy name: select by empirical bootstrap mean squared error, not a
+    theoretical plug-in estimator. The legacy alpha argument is unused.
     """
-    # Compute bias and variance estimates for the candidate block lengths
-    bias, variance = compute_bias_and_variance(data, block_lengths, autocorr, lag)
-
-    # Compute mean squared error (MSE) contributions for each block length
-    mse_contributions = (bias**2) / (variance + 1e-8)  # Add small constant to avoid division by zero
+    block_lengths = [k for k in block_lengths if 0 < k < len(data)]
+    if not block_lengths:
+        raise ValueError("No valid candidate block lengths")
+    bias, variance = compute_bias_and_variance(data, block_lengths, autocorr_fun, lag)
+    mse_contributions = bias**2 + variance
+    if not np.isfinite(mse_contributions).all():
+        raise ValueError("Undefined bootstrap statistic")
 
     # Find the block length with the minimum MSE contribution
     optimal_block_index = np.argmin(mse_contributions)  # Index of the optimal block length
@@ -1398,6 +1399,9 @@ def conditioned_autocorrelation(df, S, feature='log_returns', max_lag=20, verbos
         #    cumsum[t+tau-1] - cumsum[t] == 0
         #
         # For tau==1 the “interval” is empty so we always take the pair.
+        if tau >= n:
+            acf[tau] = np.nan
+            continue
         if tau == 1:
             valid = np.ones(n - tau, dtype=bool)
         else:
@@ -1427,13 +1431,12 @@ def echo_swaps_detection(swaps):
     # Create arrays that compare consecutive rows (only up to len-1)
     same_block  = block_numbers_arr[:-1] == block_numbers_arr[1:]
     same_origin = origin_arr[:-1] == origin_arr[1:]
-    same_tx_hash = tx_hash_arr[:-1] == tx_hash_arr[1:]
     # Check if the event pairs are one of the two valid combinations
     valid_events = ((event_arr[:-1] == 'swap_x2y') & (event_arr[1:] == 'swap_y2x')) | \
                 ((event_arr[:-1] == 'swap_y2x') & (event_arr[1:] == 'swap_x2y'))
 
     # Combine conditions to create a mask for valid consecutive rows
-    mask = same_block & same_origin & valid_events# & same_tx_hash
+    mask = same_block & same_origin & valid_events
 
     # Use the mask to select the appropriate values
     selected_block_numbers = block_numbers_arr[:-1][mask]
@@ -1441,11 +1444,9 @@ def echo_swaps_detection(swaps):
     selected_amount0       = amount0_arr[:-1][mask]
     selected_amount0_next  = amount0_arr[1:][mask]
     selected_tx_hash_1     = tx_hash_arr[:-1][mask]
-    selected_tx_hash_2     = tx_hash_arr[1:][mask]
 
     # Build the swap_amounts and tx_hashes lists
     swap_amounts = [[a, b] for a, b in zip(selected_amount0, selected_amount0_next)]
-    # tx_hashes    = [[h1, h2] for h1, h2 in zip(selected_tx_hash_1, selected_tx_hash_2)]
 
     # Create the resulting DataFrame
     echo_swaps = pd.DataFrame({

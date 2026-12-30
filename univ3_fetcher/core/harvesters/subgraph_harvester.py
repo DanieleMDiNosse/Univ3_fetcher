@@ -15,27 +15,28 @@ Behavior remains the same:
 from __future__ import annotations
 
 import datetime as _dt
-import json
 import os
-import pickle
-import shutil
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 import requests
 import yaml
 from eth_defi.provider.multi_provider import create_multi_provider_web3
+from univ3_fetcher.core.providers import gateway_headers, rpc_urls
 from web3 import Web3
 from web3._utils.events import get_event_data
 from web3.exceptions import TransactionNotFound
 
 from decimal import Decimal
 
+from univ3_fetcher.core.harvesters.rpc_harvester import (
+    check_output, load_checkpoint, merge_chunks, save_checkpoint,
+)
+from univ3_fetcher.core.event_store import write_chunk, write_events
 from univ3_fetcher.core.utils import sqrtPriceX96_to_price
 
 # ---------- Optional progress bar ----------
@@ -55,14 +56,7 @@ except Exception:
 
 # ---------------- Configuration ----------------
 
-# Get config path from environment or use default relative to repo root
-_config_path_env = os.environ.get("DATA_FETCH_CONFIG_PATH")
-if _config_path_env:
-    CONFIG_PATH = _config_path_env
-else:
-    # Try to find repo root (3 levels up from this file)
-    _repo_root = Path(__file__).resolve().parent.parent.parent.parent
-    CONFIG_PATH = str(_repo_root / "data_fetch_config.yml")
+CONFIG_PATH = os.environ.get("DATA_FETCH_CONFIG_PATH", "data_fetch_config.yml")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "graph_url": "",
@@ -73,7 +67,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "subgraph_page_size": 1000,
     "chunk_events": 10000,
     "checkpoint_path": "univ3_checkpoint.json",
-    "out_dir": "data/univ3_{pool}_pkl",
+    "out_dir": "data/univ3_{pool}_parquet",
     "skip_gas_data": True,
     "batch_receipt_size": 100,
     "compute_price_column": True,
@@ -92,23 +86,18 @@ def _to_unix(ts: Any) -> int:
 
 
 def load_config(path: str) -> Dict[str, Any]:
-    if not os.path.exists(path):
-        print(f"Configuration file {path!r} not found. Using defaults.")
-        cfg = DEFAULT_CONFIG.copy()
-    else:
-        with open(path, "r") as fh:
-            loaded = yaml.safe_load(fh) or {}
-        cfg = DEFAULT_CONFIG.copy()
-        cfg.update(loaded)
-
-    cfg["json_rpc_urls"] = [str(u).strip() for u in cfg.get("json_rpc_urls", []) if str(u).strip()]
-    if not cfg["json_rpc_urls"]:
-        raise ValueError("Config field 'json_rpc_urls' must be a non-empty list (needed for receipts).")
-
-    cfg["graph_url"] = str(cfg["graph_url"]).strip()
-    if not cfg["graph_url"]:
-        raise ValueError("Config field 'graph_url' must be set to a valid Uniswap v3 subgraph endpoint.")
-
+    with open(path, encoding="utf-8") as fh:
+        loaded = yaml.safe_load(fh)
+    if not isinstance(loaded, dict):
+        raise ValueError("Expected a configuration mapping")
+    cfg = {**DEFAULT_CONFIG, **loaded}
+    cfg["json_rpc_urls"] = rpc_urls(cfg)
+    for key in ("skip_gas_data", "compute_price_column"):
+        if not isinstance(cfg.get(key, True), bool):
+            raise ValueError(f"{key} must be a boolean")
+    if not isinstance(cfg["graph_url"], str) or not cfg["graph_url"].strip():
+        raise ValueError("Set graph_url to the Uniswap v3 subgraph endpoint")
+    cfg["graph_url"] = cfg["graph_url"].strip()
     cfg["pool_addr"] = Web3.to_checksum_address(cfg["pool_addr"]).lower()
 
     cfg["start_ts"] = _to_unix(cfg["start_ts"])
@@ -146,24 +135,33 @@ Q96 = 1 << 96
 # ---------------- Graph helpers ----------------
 
 def gql(query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
+    headers = gateway_headers(GRAPH_URL)
     for attempt in range(5):
         try:
-            r = requests.post(GRAPH_URL, json={"query": query, "variables": variables}, timeout=60)
+            r = requests.post(GRAPH_URL, json={"query": query, "variables": variables},
+                              headers=headers, allow_redirects=False, timeout=60)
+            if r.status_code in (401, 403):
+                raise PermissionError("GraphQL authentication refused; check the key and subgraph permissions")
             r.raise_for_status()
             data = r.json()
-            if "errors" in data:
-                raise RuntimeError(str(data["errors"]))
+            if data.get("errors"):
+                # The Graph may report authorization failure in a successful HTTP response.
+                if "auth error" in str(data["errors"]).lower():
+                    raise PermissionError("GraphQL authentication refused; check the key and subgraph permissions")
+                raise RuntimeError("GraphQL query failed")
             return data["data"]
+        except PermissionError:
+            raise
         except Exception:
             if attempt == 4:
-                raise
+                break
             time.sleep(1.0 + attempt * 0.5)
     raise RuntimeError("GraphQL request failed after retries")
 
 
 Q_SWAP_PAGE = """
 query($pool: Bytes!, $lo: BigInt!, $hi: BigInt!, $afterId: ID!, $n: Int!) {
-  swaps(first: $n, orderBy: timestamp, orderDirection: asc,
+  swaps(first: $n, orderBy: id, orderDirection: asc,
         where: { pool: $pool, timestamp_gte: $lo, timestamp_lt: $hi, id_gt: $afterId }) {
     id
     timestamp
@@ -182,7 +180,7 @@ query($pool: Bytes!, $lo: BigInt!, $hi: BigInt!, $afterId: ID!, $n: Int!) {
 
 Q_MINT_PAGE = """
 query($pool: Bytes!, $lo: BigInt!, $hi: BigInt!, $afterId: ID!, $n: Int!) {
-  mints(first: $n, orderBy: timestamp, orderDirection: asc,
+  mints(first: $n, orderBy: id, orderDirection: asc,
         where: { pool: $pool, timestamp_gte: $lo, timestamp_lt: $hi, id_gt: $afterId }) {
     id
     timestamp
@@ -202,7 +200,7 @@ query($pool: Bytes!, $lo: BigInt!, $hi: BigInt!, $afterId: ID!, $n: Int!) {
 
 Q_BURN_PAGE = """
 query($pool: Bytes!, $lo: BigInt!, $hi: BigInt!, $afterId: ID!, $n: Int!) {
-  burns(first: $n, orderBy: timestamp, orderDirection: asc,
+  burns(first: $n, orderBy: id, orderDirection: asc,
         where: { pool: $pool, timestamp_gte: $lo, timestamp_lt: $hi, id_gt: $afterId }) {
     id
     timestamp
@@ -250,12 +248,11 @@ def find_first_event_block(pool: str, start_ts: int) -> Optional[int]:
     d = gql(Q_FIRST_EVENT_BLOCKS, {"pool": pool, "ts": start_ts})
     cands = []
     for key in ("s", "m", "b"):
-        arr = d.get(key) or []
+        arr = d[key]
+        if not isinstance(arr, list):
+            raise RuntimeError("Invalid first-event response")
         if arr:
-            try:
-                cands.append(int(arr[0]["transaction"]["blockNumber"]))
-            except Exception:
-                pass
+            cands.append(int(arr[0]["transaction"]["blockNumber"]))
     return min(cands) if cands else None
 
 
@@ -272,10 +269,6 @@ def fetch_pool_state_and_decimals_at_block(pool: str, block_num: int) -> Tuple[i
     return L, sP, tk, dec0, dec1
 
 
-@dataclass
-class Cursor:
-    last_id: str = ""
-    exhausted: bool = False
 
 
 @dataclass
@@ -319,7 +312,7 @@ class EventRow:
 
 # ---------------- Receipt helpers (RPC) ----------------
 
-SWAP_TOPIC0 = Web3.keccak(text="Swap(address,address,int256,int256,uint160,uint128,int24)").hex()
+SWAP_TOPIC0 = Web3.to_hex(Web3.keccak(text="Swap(address,address,int256,int256,uint160,uint128,int24)"))
 SWAP_EVENT_ABI = {
     "anonymous": False,
     "inputs": [
@@ -373,7 +366,7 @@ def enrich_swaps_with_liquidity(rows: List[EventRow], receipts_cache: Dict[str, 
                 if (lg.get("address","").lower() != POOL_ADDR):
                     continue
                 t0raw = lg.get("topics", [None])[0]
-                t0 = t0raw.hex() if hasattr(t0raw, "hex") else t0raw
+                t0 = Web3.to_hex(t0raw) if hasattr(t0raw, "hex") else t0raw
                 if t0 != SWAP_TOPIC0:
                     continue
                 liq = _decode_liquidity_from_log(lg)
@@ -401,13 +394,13 @@ def enrich_swaps_with_liquidity(rows: List[EventRow], receipts_cache: Dict[str, 
             logs = w3.eth.get_logs({
                 "fromBlock": r.blockNumber,
                 "toBlock": r.blockNumber,
-                "address": POOL_ADDR,
+                "address": Web3.to_checksum_address(POOL_ADDR),
                 "topics": [SWAP_TOPIC0],
             })
             for lg in logs:
                 # Web3 returns attribute access; normalize
                 txh = lg.get("transactionHash")
-                txh_hex = txh.hex() if hasattr(txh, "hex") else str(txh)
+                txh_hex = Web3.to_hex(txh) if hasattr(txh, "hex") else str(txh)
                 if txh_hex != r.transactionHash:
                     continue
                 if int(lg.get("logIndex")) != r.logIndex:
@@ -417,24 +410,19 @@ def enrich_swaps_with_liquidity(rows: List[EventRow], receipts_cache: Dict[str, 
                     r.liquidityAfter_event = liq
                     break
         except Exception:
-            # leave as None if not obtainable
-            pass
+            raise RuntimeError(f"Swap lookup failed at block {r.blockNumber}") from None
+        if r.liquidityAfter_event is None:
+            raise RuntimeError(f"Missing swap liquidity at block {r.blockNumber}")
 
 def enrich_with_gas(rows: List[EventRow], receipts_cache: Dict[str, Any]) -> None:
     block_base_fee_cache: Dict[int, Optional[int]] = {}
     for r in rows:
         rc = receipts_cache.get(r.transactionHash)
-        if not rc:
-            continue
-        try:
-            r.gasUsed = int(rc.get("gasUsed")) if rc.get("gasUsed") is not None else None
-        except Exception:
-            pass
-        try:
-            eff_gp = rc.get("effectiveGasPrice")
-            r.effectiveGasPrice = int(eff_gp) if eff_gp is not None else r.effectiveGasPrice
-        except Exception:
-            pass
+        if not rc or rc.get("gasUsed") is None:
+            raise RuntimeError("Missing gas receipt")
+        r.gasUsed = int(rc["gasUsed"])
+        if rc.get("effectiveGasPrice") is not None:
+            r.effectiveGasPrice = int(rc["effectiveGasPrice"])
         block_number: Optional[int] = None
         try:
             bn = rc.get("blockNumber")
@@ -472,24 +460,12 @@ def enrich_with_gas(rows: List[EventRow], receipts_cache: Dict[str, Any]) -> Non
             except Exception:
                 pass
 
-        priority_fee_val: Optional[int] = None
-        if r.effectiveGasPrice is not None:
-            try:
-                eff_gp_int = int(r.effectiveGasPrice)
-                if base_fee_val is not None:
-                    priority_fee_val = max(eff_gp_int - int(base_fee_val), 0)
-                else:
-                    priority_fee_val = eff_gp_int
-            except Exception:
-                priority_fee_val = None
-        elif r.gasPrice is not None:
-            try:
-                priority_fee_val = int(r.gasPrice)
-                r.effectiveGasPrice = int(r.gasPrice)
-            except Exception:
-                priority_fee_val = None
-
-        r.priorityFeePerGas = priority_fee_val
+        # gasPrice may be a fee cap, not the actual payment. Do not infer a tip
+        # without the receipt's effective price and the block's base fee.
+        r.priorityFeePerGas = (
+            max(r.effectiveGasPrice - base_fee_val, 0)
+            if r.effectiveGasPrice is not None and base_fee_val is not None else None
+        )
 
 
 # ---------------- Utility ----------------
@@ -520,133 +496,33 @@ def compute_price_value(sqrt_val: Optional[int], dec0: Optional[int], dec1: Opti
 
 # ---------------- Paging generators ----------------
 
-@dataclass
-class Streams:
-    swap: Cursor
-    mint: Cursor
-    burn: Cursor
-    buf_swap: List[Dict[str, Any]]
-    buf_mint: List[Dict[str, Any]]
-    buf_burn: List[Dict[str, Any]]
-
-
-def page_swaps(pool: str, lo_ts: int, hi_ts: int, cur: Cursor) -> List[Dict[str, Any]]:
-    d = gql(Q_SWAP_PAGE, {"pool": pool, "lo": lo_ts, "hi": hi_ts, "afterId": cur.last_id or "", "n": PAGE_SIZE})
-    return d.get("swaps") or []
-
-def page_mints(pool: str, lo_ts: int, hi_ts: int, cur: Cursor) -> List[Dict[str, Any]]:
-    d = gql(Q_MINT_PAGE, {"pool": pool, "lo": lo_ts, "hi": hi_ts, "afterId": cur.last_id or "", "n": PAGE_SIZE})
-    return d.get("mints") or []
-
-def page_burns(pool: str, lo_ts: int, hi_ts: int, cur: Cursor) -> List[Dict[str, Any]]:
-    d = gql(Q_BURN_PAGE, {"pool": pool, "lo": lo_ts, "hi": hi_ts, "afterId": cur.last_id or "", "n": PAGE_SIZE})
-    return d.get("burns") or []
-
-
-@dataclass
-class Cursor:
-    last_id: str = ""
-    exhausted: bool = False
-
-
-@dataclass
-class Streams:
-    swap: Cursor
-    mint: Cursor
-    burn: Cursor
-    buf_swap: List[Dict[str, Any]]
-    buf_mint: List[Dict[str, Any]]
-    buf_burn: List[Dict[str, Any]]
-
-
 def merged_event_stream(pool: str, lo_ts: int, hi_ts: int) -> Iterator[Tuple[str, Dict[str, Any]]]:
-    st = Streams(Cursor(), Cursor(), Cursor(), [], [], [])
-    def refill(kind: str):
-        cur = getattr(st, kind)
-        buf = getattr(st, f"buf_{kind}")
-        if cur.exhausted or len(buf) >= PAGE_SIZE // 4:
-            return
-        page_fn = {"swap": page_swaps, "mint": page_mints, "burn": page_burns}[kind]
-        while True:
-            page = page_fn(pool, lo_ts, hi_ts, cur)
-            if not page:
-                cur.exhausted = True
-                break
-            buf.extend(page)
-            cur.last_id = page[-1]["id"]
-            if len(buf) > 0:
-                break
+    """Page by ID within bounded half-open time windows, then restore chain order."""
+    if not PAGE_SIZE or not 1 <= PAGE_SIZE <= 1000:
+        raise ValueError("subgraph_page_size must be between 1 and 1000")
+    for lo in range(lo_ts, hi_ts, 3600):
+        hi = min(lo + 3600, hi_ts)
+        events = {}
+        for kind, query in (("swap", Q_SWAP_PAGE), ("mint", Q_MINT_PAGE), ("burn", Q_BURN_PAGE)):
+            after = ""
+            while True:
+                data = gql(query, {"pool": pool, "lo": lo, "hi": hi, "afterId": after, "n": PAGE_SIZE})
+                page = data.get(kind + "s")
+                if not isinstance(page, list):
+                    raise RuntimeError(f"Invalid {kind} page")
+                if not page:
+                    break
+                for item in page:
+                    if not item["id"] > after or not lo <= int(item["timestamp"]) < hi:
+                        raise RuntimeError("Invalid subgraph pagination")
+                    after = item["id"]
+                    position = (int(item["transaction"]["blockNumber"]), int(item["logIndex"]))
+                    if position in events:
+                        raise RuntimeError("Duplicate subgraph log")
+                    events[position] = (kind, item)
+        for position in sorted(events):
+            yield events[position]
 
-    refill("swap"); refill("mint"); refill("burn")
-
-    while True:
-        if all([st.swap.exhausted, st.mint.exhausted, st.burn.exhausted]) and not (st.buf_swap or st.buf_mint or st.buf_burn):
-            return
-
-        cands: List[Tuple[str, Dict[str, Any], Tuple[int, int, int]]] = []
-        if st.buf_swap:
-            s = st.buf_swap[0]
-            cands.append(("swap", s, (int(s["timestamp"]), int(s["transaction"]["blockNumber"]), int(s["logIndex"] or 0))))
-        if st.buf_mint:
-            m = st.buf_mint[0]
-            cands.append(("mint", m, (int(m["timestamp"]), int(m["transaction"]["blockNumber"]), int(m["logIndex"] or 0))))
-        if st.buf_burn:
-            b = st.buf_burn[0]
-            cands.append(("burn", b, (int(b["timestamp"]), int(b["transaction"]["blockNumber"]), int(b["logIndex"] or 0))))
-
-        if not cands:
-            refill("swap"); refill("mint"); refill("burn")
-            if not (st.buf_swap or st.buf_mint or st.buf_burn):
-                return
-            continue
-
-        cands.sort(key=lambda x: x[2])
-        etype, item, _ = cands[0]
-        if etype == "swap":
-            st.buf_swap.pop(0); refill("swap")
-        elif etype == "mint":
-            st.buf_mint.pop(0); refill("mint")
-        else:
-            st.buf_burn.pop(0); refill("burn")
-
-        yield etype, item
-
-
-# ---------------- Checkpoint helpers ----------------
-
-def load_checkpoint(path: str) -> Optional[Dict[str, Any]]:
-    if not os.path.exists(path):
-        return None
-    with open(path, "r") as f:
-        return json.load(f)
-
-def atomic_write_json(path: str, payload: Dict[str, Any]):
-    d = os.path.dirname(os.path.abspath(path)) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".ckpt_", dir=d, text=True)
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(payload, f, separators=(",", ":"), sort_keys=True)
-        os.replace(tmp, path)
-    except Exception:
-        try: os.remove(tmp)
-        except Exception: pass
-        raise
-
-def save_checkpoint(path: str, data: Dict[str, Any]):
-    atomic_write_json(path, data)
-
-
-def pickle_write_chunk(df: pd.DataFrame, root_dir: str, first_block: int, last_block: int) -> str:
-    os.makedirs(root_dir, exist_ok=True)
-    chunk_name = f"blocks_{first_block}_{last_block}.pkl"
-    out_path = os.path.join(root_dir, chunk_name)
-    if os.path.exists(out_path):
-        os.remove(out_path)
-    df.to_pickle(out_path, compression=None, protocol=pickle.HIGHEST_PROTOCOL)
-    return out_path
-
-
-# ---------------- Driver ----------------
 
 def run_harvester():
     """Run the subgraph harvester with loaded configuration."""
@@ -677,6 +553,9 @@ def run_harvester():
     print(f"Settings: PAGE_SIZE={PAGE_SIZE}, CHUNK_EVENTS={CHUNK_EVENTS}, SKIP_GAS={SKIP_GAS_DATA}")
 
     ckpt = load_checkpoint(CHECKPOINT_PATH)
+    merged_path = Path("data") / f"{POOL_ADDR}.parquet"
+    if ckpt is None and merged_path.exists():
+        raise FileExistsError(f"Existing dataset: {merged_path}. Use a fresh working directory.")
 
     cur_L = cur_sqrt = cur_tick = None
     TOKEN0_DECIMALS = TOKEN1_DECIMALS = None
@@ -684,6 +563,12 @@ def run_harvester():
     first_window_block: Optional[int] = None
     last_window_block: Optional[int] = None
 
+    settings = [CHUNK_EVENTS, SKIP_GAS_DATA, COMPUTE_PRICE]
+    if min(CHUNK_EVENTS, BATCH_RECEIPT_SIZE) <= 0:
+        raise ValueError("Chunk and batch sizes must be positive")
+    if ckpt is not None and (ckpt.get("version") != "subgraph_v3" or ckpt.get("settings") != settings):
+        raise RuntimeError("Incompatible subgraph checkpoint; use new paths")
+    check_output(OUT_DIR, ckpt)
     if ckpt and ckpt.get("pool") == POOL_ADDR and ckpt.get("start_ts") == START_TS and ckpt.get("end_ts") == END_TS:
         print("Resuming from checkpoint…")
         cur_L = int(ckpt["cur_L"])
@@ -693,99 +578,27 @@ def run_harvester():
         TOKEN1_DECIMALS = ckpt.get("token1_decimals")
         first_window_block = ckpt.get("first_window_block")
         last_window_block = ckpt.get("last_window_block")
-        out_dir_ckpt = ckpt.get("out_pickle_dir")
-        if out_dir_ckpt and out_dir_ckpt != OUT_DIR:
-            print(f"  ⚠️  Output directory changed from ckpt: {out_dir_ckpt} -> {OUT_DIR}")
+    elif ckpt is not None:
+        raise RuntimeError("Checkpoint pool or time range mismatch")
     else:
         b0 = find_first_event_block(POOL_ADDR, START_TS)
         if b0 is None:
             print("No events found in the requested window; nothing to do.")
-            raise SystemExit(0)
+            return
         first_window_block = b0
         prev_block = max(b0 - 1, 0)
 
         cur_L, cur_sqrt, cur_tick, TOKEN0_DECIMALS, TOKEN1_DECIMALS = fetch_pool_state_and_decimals_at_block(POOL_ADDR, prev_block)
         print(f"Initial state at block {prev_block}: L={cur_L}, sP={cur_sqrt}, tick={cur_tick}")
-        if os.path.isdir(OUT_DIR):
-            print(f"Removing previous output directory {OUT_DIR}")
-            shutil.rmtree(OUT_DIR)
-        elif os.path.exists(OUT_DIR):
-            print(f"Removing previous output file {OUT_DIR}")
-            os.remove(OUT_DIR)
-
         ckpt = {
-        "version": "subgraph_first_v1",
-        "pool": POOL_ADDR,
-        "start_ts": START_TS,
-        "end_ts": END_TS,
-        "first_window_block": first_window_block,
-        "last_window_block": None,
-        "cur_L": int(cur_L),
-        "cur_sqrt": int(cur_sqrt),
-        "cur_tick": int(cur_tick),
-        "token0_decimals": TOKEN0_DECIMALS,
-        "token1_decimals": TOKEN1_DECIMALS,
-        "events_written": 0,
-        "out_pickle_dir": OUT_DIR,
-        "cursor": {
-            "swap_last_id": "",
-            "mint_last_id": "",
-            "burn_last_id": "",
-            "exhausted_swap": False,
-            "exhausted_mint": False,
-            "exhausted_burn": False,
-            "last_timestamp_seen": START_TS,
-        },
-    }
+            "version": "subgraph_v3", "settings": settings, "chunks": [],
+            "pool": POOL_ADDR, "start_ts": START_TS, "end_ts": END_TS,
+            "first_window_block": first_window_block, "last_window_block": None,
+            "cur_L": cur_L, "cur_sqrt": cur_sqrt, "cur_tick": cur_tick,
+            "token0_decimals": TOKEN0_DECIMALS, "token1_decimals": TOKEN1_DECIMALS,
+            "events_written": 0, "out_parquet_dir": OUT_DIR, "resume_ts": START_TS,
+        }
         save_checkpoint(CHECKPOINT_PATH, ckpt)
-
-    cur_swap = Cursor(ckpt["cursor"]["swap_last_id"], ckpt["cursor"]["exhausted_swap"])
-    cur_mint = Cursor(ckpt["cursor"]["mint_last_id"], ckpt["cursor"]["exhausted_mint"])
-    cur_burn = Cursor(ckpt["cursor"]["burn_last_id"], ckpt["cursor"]["exhausted_burn"])
-
-    def merged_stream_with_cursors(pool: str, lo_ts: int, hi_ts: int, cur_swap: Cursor, cur_mint: Cursor, cur_burn: Cursor):
-        st = Streams(cur_swap, cur_mint, cur_burn, [], [], [])
-
-        def refill(kind: str):
-            cur = getattr(st, kind)
-            buf = getattr(st, f"buf_{kind}")
-            if cur.exhausted or len(buf) >= PAGE_SIZE // 4:
-                return
-            page_fn = {"swap": page_swaps, "mint": page_mints, "burn": page_burns}[kind]
-            while True:
-                page = page_fn(pool, lo_ts, hi_ts, cur)
-                if not page:
-                    cur.exhausted = True
-                    break
-                buf.extend(page)
-                cur.last_id = page[-1]["id"]
-                ckpt["cursor"][f"{kind}_last_id"] = cur.last_id
-                if len(buf) > 0:
-                    break
-
-        refill("swap"); refill("mint"); refill("burn")
-
-    while True:
-        if all([st.swap.exhausted, st.mint.exhausted, st.burn.exhausted]) and not (st.buf_swap or st.buf_mint or st.buf_burn):
-            return
-        cands: List[Tuple[str, Dict[str, Any], Tuple[int,int,int]]] = []
-        if st.buf_swap:
-            s = st.buf_swap[0]; cands.append(("swap", s, (int(s["timestamp"]), int(s["transaction"]["blockNumber"]), int(s["logIndex"] or 0))))
-        if st.buf_mint:
-            m = st.buf_mint[0]; cands.append(("mint", m, (int(m["timestamp"]), int(m["transaction"]["blockNumber"]), int(m["logIndex"] or 0))))
-        if st.buf_burn:
-            b = st.buf_burn[0]; cands.append(("burn", b, (int(b["timestamp"]), int(b["transaction"]["blockNumber"]), int(b["logIndex"] or 0))))
-        if not cands:
-            refill("swap"); refill("mint"); refill("burn")
-            if not (st.buf_swap or st.buf_mint or st.buf_burn):
-                return
-            continue
-        cands.sort(key=lambda x: x[2])
-        etype, item, _ = cands[0]
-        if etype == "swap": st.buf_swap.pop(0); refill("swap")
-        elif etype == "mint": st.buf_mint.pop(0); refill("mint")
-        else: st.buf_burn.pop(0); refill("burn")
-        yield etype, item
 
     start_t = time.time()
     buf_rows: List[EventRow] = []
@@ -856,20 +669,22 @@ def run_harvester():
             sqrt_for_price = r.sqrtPriceX96_event or r.sqrt_after or r.sqrt_before
             r.price = compute_price_value(sqrt_for_price, ckpt.get("token0_decimals"), ckpt.get("token1_decimals"))
 
-        df = pd.DataFrame([r.__dict__ for r in buf_rows])
+        df = pd.DataFrame([r.__dict__ for r in buf_rows], dtype=object)
 
         fb = int(chunk_first_block) if chunk_first_block is not None else int(df["blockNumber"].min())
         lb = int(chunk_last_block) if chunk_last_block is not None else int(df["blockNumber"].max())
         last_window_block = max(last_window_block or lb, lb)
 
-        path = pickle_write_chunk(df, OUT_DIR, fb, lb)
+        path = write_chunk(df, OUT_DIR, fb, lb, source="subgraph", pool=POOL_ADDR)
+        ckpt["chunks"].append(Path(path).name)
+        ckpt["resume_ts"] = buf_rows[-1].timestamp
         events_total += len(df)
 
         ckpt.update({
             "cur_L": int(cur_L), "cur_sqrt": int(cur_sqrt), "cur_tick": int(cur_tick),
             "events_written": int(events_total),
             "last_window_block": int(last_window_block),
-            "out_pickle_dir": OUT_DIR,
+            "out_parquet_dir": OUT_DIR,
         })
         save_checkpoint(CHECKPOINT_PATH, ckpt)
 
@@ -880,10 +695,15 @@ def run_harvester():
         chunk_last_block = None
 
     print("Streaming events from subgraph…")
-    stream_iter = merged_stream_with_cursors(POOL_ADDR, START_TS, END_TS, cur_swap, cur_mint, cur_burn)
+    stream_iter = merged_event_stream(POOL_ADDR, ckpt["resume_ts"], END_TS + 1)
 
     for etype, ev in stream_iter:
         bn = int(ev["transaction"]["blockNumber"])
+        # Replay the last committed second, skipping only committed blocks.
+        if ckpt["last_window_block"] is not None and bn <= ckpt["last_window_block"]:
+            continue
+        if len(buf_rows) >= CHUNK_EVENTS and bn != chunk_last_block:
+            flush_chunk()
         ts = int(ev["timestamp"])
         txh = ev["transaction"]["id"]
 
@@ -931,32 +751,15 @@ def run_harvester():
 
         buf_rows.append(row)
         pb_events.update(1)
-        if len(buf_rows) >= CHUNK_EVENTS:
-            pb_events.set_postfix(block=bn, events=events_total + len(buf_rows))
-            flush_chunk()
 
     # Final flush
     flush_chunk()
     pb_events.close()
 
     # Merge chunk files
-    chunk_paths = sorted(
-        Path(OUT_DIR).glob("blocks_*_*.pkl"),
-        key=lambda p: tuple(int(part) if part.lstrip("-").isdigit() else 0 for part in p.stem.split("_")[1:3]),
-    )
-
-    if chunk_paths:
-        print("\n🔗 Merging chunk files into consolidated pickle…")
-        total_rows = 0
-        combined_df: Optional[pd.DataFrame] = None
-        for chunk_path in chunk_paths:
-            df_chunk = pd.read_pickle(chunk_path)
-            total_rows += len(df_chunk)
-            if combined_df is None:
-                combined_df = df_chunk
-            else:
-                combined_df = pd.concat([combined_df, df_chunk], ignore_index=True)
-
+    combined_df = merge_chunks(OUT_DIR, ckpt)
+    total_rows = len(combined_df)
+    if total_rows:
         if COMPUTE_PRICE:
             if "price" not in combined_df.columns or combined_df["price"].isna().all():
                 def _price_row(r):
@@ -967,13 +770,11 @@ def run_harvester():
                         return np.nan
                 combined_df["price"] = combined_df.apply(_price_row, axis=1)
 
-        merged_dir = Path("data")
-        merged_dir.mkdir(parents=True, exist_ok=True)
-        merged_path = merged_dir / f"{POOL_ADDR}.pkl"
-        combined_df.to_pickle(merged_path, compression=None, protocol=pickle.HIGHEST_PROTOCOL)
+        merged_path.parent.mkdir(parents=True, exist_ok=True)
+        write_events(combined_df, merged_path, source="subgraph", pool=POOL_ADDR)
         print(f"  ✓ Combined {total_rows:,} rows → {merged_path}")
     else:
-        print("\n⚠️  No chunk files found to merge into a consolidated pickle.")
+        print("\n⚠️  No chunk files found to merge into a consolidated Parquet file.")
 
     elapsed_total = time.time() - start_t
     print(f"\n{'='*60}")

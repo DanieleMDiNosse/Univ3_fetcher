@@ -1,10 +1,14 @@
-pool_addr: 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640
-start_ts: 2023-01-01T00:00:00Z
-end_ts: 2023-01-01T11:59:59Z
+# Ethereum mainnet · USDC / WETH · two historical blocks, inclusive UTC seconds.
+# Leave this list empty to read ETH_RPC_URL from the environment.
+json_rpc_urls: []
+# Only used by univ3-fetch-subgraph. Set THEGRAPH_API_KEY in the environment.
+graph_url: "https://gateway.thegraph.com/api/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"
+pool_addr: "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"
+start_ts: 1672791047
+end_ts: 1672791059
 chunk_size_blocks: 200
 parallel_workers: 8
-batch_receipt_size: 100
-checkpoint_path: data/univ3_checkpoint.json
+checkpoint_path: data/event_checkpoint.json
 out_dir: data/univ3_{pool}
 skip_gas_data: true
 compute_price_column: true

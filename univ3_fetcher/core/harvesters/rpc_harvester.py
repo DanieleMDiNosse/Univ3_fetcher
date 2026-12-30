@@ -6,7 +6,7 @@ Overview
 This script extracts Swap, Mint, and Burn events for a single Uniswap v3 pool
 over a given time window, enriches each event with the pool's *running state*
 before/after the event, and (optionally) augments rows with on-chain gas data:
-`gasUsed`, `gasPrice`, and `effectiveGasPrice`. Results are persisted as pickled DataFrames.
+`gasUsed`, `gasPrice`, and `effectiveGasPrice`. Results are persisted as Parquet files.
 All runtime parameters are loaded from `data_fetch_config.yml` (see sample file).
 
 Key features
@@ -27,7 +27,7 @@ Workflow (high level)
 4) **Fetch origins only** for unique `transactionHash` values.
 5) If `SKIP_GAS_DATA` is False, batch-fetch gas fields for those hashes.
 6) Walk the event sequence in block/log order to compute pool *running state*.
-7) Append rows to the pickled output and persist a checkpoint.
+7) Append rows to the Parquet output and persist a checkpoint.
 
 Configuration knobs
 -------------------
@@ -88,27 +88,26 @@ Running-state (derived):
 import datetime
 import json
 import os
-import pickle
-import shutil
 import tempfile
 import time
 import numbers
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from pathlib import Path
 
 import pandas as pd
 from eth_defi.provider.multi_provider import create_multi_provider_web3
+from univ3_fetcher.core.providers import rpc_urls
 from web3 import Web3
 from web3._utils.events import get_event_data
 import yaml
 import numpy as np
 
+from univ3_fetcher.core.event_store import write_chunk, write_events, read_events
 from univ3_fetcher.core.utils import sqrtPriceX96_to_price
 
 # ---------------- Configuration ----------------
-CONFIG_PATH = os.environ.get("DATA_FETCH_CONFIG_PATH", "parameters_yml/data_fetch_config.yml")
+CONFIG_PATH = os.environ.get("DATA_FETCH_CONFIG_PATH", "data_fetch_config.yml")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "json_rpc_urls": [],
@@ -119,52 +118,24 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "parallel_workers": 8,
     "batch_receipt_size": 100,
     "checkpoint_path": "univ3_checkpoint.json",
-    "out_dir": "data/univ3_{pool}_pkl",
+    "out_dir": "data/univ3_{pool}_parquet",
     "skip_gas_data": False,
     "compute_price_column": True,
 }
 
 
 def load_config(path: str) -> Dict[str, Any]:
-    if not os.path.exists(path):
-        print(f"Configuration file {path!r} not found. Using defaults.")
-        return DEFAULT_CONFIG.copy()
-    with open(path, "r") as fh:
-        loaded = yaml.safe_load(fh) or {}
-    cfg = DEFAULT_CONFIG.copy()
-    cfg.update(loaded)
-    if not isinstance(cfg.get("json_rpc_urls"), list) or not cfg["json_rpc_urls"]:
-        raise ValueError("Config field 'json_rpc_urls' must be a non-empty list.")
+    with open(path, encoding="utf-8") as fh:
+        loaded = yaml.safe_load(fh)
+    if not isinstance(loaded, dict):
+        raise ValueError("Expected a configuration mapping")
+    cfg = {**DEFAULT_CONFIG, **loaded}
+    cfg["json_rpc_urls"] = rpc_urls(cfg)
+    for key in ("skip_gas_data", "compute_price_column"):
+        if not isinstance(cfg.get(key, True), bool):
+            raise ValueError(f"{key} must be a boolean")
     return cfg
 
-
-CONFIG = load_config(CONFIG_PATH)
-
-JSON_RPC_URLS: List[str] = [str(url).strip() for url in CONFIG["json_rpc_urls"] if str(url).strip()]
-if not JSON_RPC_URLS:
-    raise ValueError("No valid RPC URLs provided in configuration.")
-JSON_RPC_LINE = " ".join(JSON_RPC_URLS)
-
-POOL_ADDR = Web3.to_checksum_address(CONFIG["pool_addr"]).lower()
-START_TS: Union[int, str] = CONFIG["start_ts"]
-END_TS: Union[int, str] = CONFIG["end_ts"]
-CHUNK_SIZE_BLOCKS = int(CONFIG["chunk_size_blocks"])
-PARALLEL_WORKERS = int(CONFIG["parallel_workers"])
-BATCH_RECEIPT_SIZE = int(CONFIG["batch_receipt_size"])
-CHECKPOINT_PATH = CONFIG["checkpoint_path"]
-
-raw_out_dir = str(CONFIG["out_dir"])
-OUT_DIR = raw_out_dir.format(pool=POOL_ADDR)
-SKIP_GAS_DATA = bool(CONFIG["skip_gas_data"])
-COMPUTE_PRICE = bool(CONFIG.get("compute_price_column", True))
-
-# Ensure base output directory ancestor exists upfront.
-out_parent = os.path.abspath(os.path.join(OUT_DIR, os.pardir))
-os.makedirs(out_parent, exist_ok=True)
-
-# ---------------- Setup ----------------
-w3 = create_multi_provider_web3(JSON_RPC_LINE, request_kwargs={"timeout": 60.0})
-POOL = Web3.to_checksum_address(POOL_ADDR)
 
 Q96 = 1 << 96
 
@@ -208,15 +179,9 @@ def fetch_token_decimals(pool_address: str) -> Tuple[Optional[int], Optional[int
         dec0 = int(token0_contract.functions.decimals().call())
         dec1 = int(token1_contract.functions.decimals().call())
         return dec0, dec1
-    except Exception as exc:
-        print(f"⚠️  Unable to fetch token decimals for pool {pool_address}: {exc}")
+    except Exception:
+        print("Could not retrieve token decimals; the price column will be null.")
         return (None, None)
-
-
-if COMPUTE_PRICE:
-    TOKEN0_DECIMALS, TOKEN1_DECIMALS = fetch_token_decimals(POOL)
-else:
-    TOKEN0_DECIMALS, TOKEN1_DECIMALS = (None, None)
 
 
 def derive_price_series(df: pd.DataFrame) -> pd.Series:
@@ -260,12 +225,6 @@ def to_unix(ts: Union[int, str, datetime.datetime, pd.Timestamp]) -> int:
         return int(pd.to_datetime(stripped, utc=True).value // 10**9)
     return int(pd.to_datetime(ts, utc=True).value // 10**9)
 
-START_TS = to_unix(START_TS)
-END_TS   = to_unix(END_TS)
-if END_TS < START_TS:
-    raise ValueError("END_TS must be >= START_TS")
-
-# ---------------- ABIs ----------------
 SWAP_EVENT_ABI = {
     "anonymous": False,
     "inputs": [
@@ -345,16 +304,9 @@ POOL_STATE_ABI = [
      "stateMutability":"view","type":"function"},
 ]
 
-contract = w3.eth.contract(address=POOL, abi=[SWAP_EVENT_ABI, MINT_EVENT_ABI, BURN_EVENT_ABI])
-state_c  = w3.eth.contract(address=POOL, abi=POOL_STATE_ABI)
-
-SwapEvent = contract.events.Swap
-MintEvent = contract.events.Mint
-BurnEvent = contract.events.Burn
-
-SWAP_TOPIC0 = w3.keccak(text="Swap(address,address,int256,int256,uint160,uint128,int24)").hex()
-MINT_TOPIC0 = w3.keccak(text="Mint(address,address,int24,int24,uint128,uint256,uint256)").hex()
-BURN_TOPIC0 = w3.keccak(text="Burn(address,int24,int24,uint128,uint256,uint256)").hex()
+SWAP_TOPIC0 = Web3.to_hex(Web3.keccak(text="Swap(address,address,int256,int256,uint160,uint128,int24)"))
+MINT_TOPIC0 = Web3.to_hex(Web3.keccak(text="Mint(address,address,int24,int24,uint128,uint256,uint256)"))
+BURN_TOPIC0 = Web3.to_hex(Web3.keccak(text="Burn(address,int24,int24,uint128,uint256,uint256)"))
 
 # ---------------- Block helpers with caching ----------------
 _block_cache: Dict[int, Any] = {}
@@ -387,12 +339,8 @@ def block_for_timestamp(target_ts: int, mode: str = "start") -> int:
                 ans, lo = mid, mid + 1
             else:
                 hi = mid - 1
-    return ans if ans is not None else (0 if mode == "start" else 0)
+    return ans if ans is not None else (latest + 1 if mode == "start" else -1)
 
-START_BLOCK = block_for_timestamp(START_TS, "start")
-END_BLOCK   = block_for_timestamp(END_TS,   "end")
-
-# ---------------- Metadata caches ----------------
 _rcpt_cache: Dict[str, Any] = {}
 # tx hash -> {"from": str|None, "gasPrice": int|None}
 _tx_cache: Dict[str, Dict[str, Optional[Union[str, int]]]] = {}
@@ -431,8 +379,7 @@ def batch_fetch_origins(tx_hashes: List[str]) -> Dict[str, Optional[str]]:
             return txh, _tx_cache[txh]["from"]
         except Exception:
             # cache a miss to avoid refetch storms
-            _tx_cache.setdefault(txh, {"from": None, "gasPrice": None})
-            return txh, None
+            raise RuntimeError("Transaction lookup failed") from None
 
     if to_fetch:
         with ThreadPoolExecutor(max_workers=min(10, len(to_fetch))) as ex:
@@ -464,10 +411,12 @@ def batch_fetch_gas(tx_hashes: List[str]) -> Tuple[
     def fetch_receipt(txh: str):
         try:
             rc = w3.eth.get_transaction_receipt(txh)
+            if rc is None or rc.get("gasUsed") is None:
+                raise ValueError("Invalid receipt")
             _rcpt_cache[txh] = rc
             return txh, rc
         except Exception:
-            return txh, None
+            raise RuntimeError("Receipt lookup failed") from None
 
     if to_fetch_receipts:
         with ThreadPoolExecutor(max_workers=min(10, len(to_fetch_receipts))) as ex:
@@ -487,7 +436,7 @@ def batch_fetch_gas(tx_hashes: List[str]) -> Tuple[
                 tx = w3.eth.get_transaction(h)
                 _tx_cache[h] = {"from": tx["from"], "gasPrice": tx.get("gasPrice")}
             except Exception:
-                _tx_cache[h] = {"from": None, "gasPrice": None}
+                raise RuntimeError("Transaction lookup failed") from None
 
         gprice = _tx_cache[h].get("gasPrice")
         gas_price[h] = int(gprice) if gprice is not None else None
@@ -508,82 +457,29 @@ def get_logs_chunked_any(topics_any: List[str], start_block: int, end_block: int
     """Optimized log fetching with aggressive adaptive chunking"""
     SOFT_LOG_LIMIT = 5000
 
-    def extract_suggested_range(error_msg: str):
-        import re
-        m = re.search(r'range (\d+)-(\d+)', error_msg)
-        if m:
-            return int(m.group(1)), int(m.group(2))
-        return None
-    
-    def yield_range(a: int, b: int, retry_count: int = 0):
-        if retry_count > 2:
-            chunk_size = max((b - a) // 10, 50)
-            for chunk_start in range(a, b + 1, chunk_size):
-                chunk_end = min(chunk_start + chunk_size - 1, b)
-                yield from yield_range(chunk_start, chunk_end, 0)
-            return
-        
-        filt = {
-            "fromBlock": a,
-            "toBlock": b,
-            "address": POOL,
-            "topics": [topics_any],
-        }
+    if CHUNK_SIZE_BLOCKS <= 0:
+        raise ValueError("chunk_size_blocks must be positive")
+
+    def yield_range(a: int, b: int):
         try:
-            logs = w3.eth.get_logs(filt)
-        except Exception as e:
-            msg = str(e).lower()
-            if b > a:
-                if "exceeds max results" in msg:
-                    suggested = extract_suggested_range(str(e))
-                    if suggested:
-                        s, e2 = suggested
-                        if s == a:
-                            yield from yield_range(a, e2, 0)
-                            if e2 < b:
-                                yield from yield_range(e2 + 1, b, 0)
-                            return
-                    parts = 8
-                    part_size = (b - a) // parts
-                    for i in range(parts):
-                        s = a + i * part_size
-                        e2 = a + (i + 1) * part_size - 1 if i < parts - 1 else b
-                        if s <= e2:
-                            yield from yield_range(s, e2, retry_count + 1)
-                    return
-                elif any(s in msg for s in RETRYABLE):
-                    parts = 8 if ("10000" in msg or "20000" in msg) else (4 if ("entity too large" in msg or "payload too large" in msg) else 2)
-                    part_size = (b - a + 1) // parts
-                    for i in range(parts):
-                        s = a + i * part_size
-                        e2 = a + (i + 1) * part_size - 1 if i < parts - 1 else b
-                        if s <= e2:
-                            yield from yield_range(s, e2, retry_count + 1)
-                    return
-            raise
-        
-        if len(logs) > SOFT_LOG_LIMIT and b > a:
-            mid = (a + b) // 2
-            yield from yield_range(a, mid, retry_count)
-            yield from yield_range(mid + 1, b, retry_count)
-            return
-        
-        for lg in logs:
-            yield lg
-    
+            logs = w3.eth.get_logs({"fromBlock": a, "toBlock": b,
+                                    "address": POOL, "topics": [topics_any]})
+        except Exception as exc:
+            if a == b or not any(msg in str(exc).lower() for msg in RETRYABLE):
+                raise RuntimeError(f"RPC log request failed for blocks {a}-{b}") from None
+        else:
+            if len(logs) < SOFT_LOG_LIMIT or a == b:
+                yield from logs
+                return
+        # Both subranges strictly shrink. Never replay a yielded prefix.
+        mid = (a + b) // 2
+        yield from yield_range(a, mid)
+        yield from yield_range(mid + 1, b)
+
     cur = start_block
     while cur <= end_block:
         to_blk = min(cur + CHUNK_SIZE_BLOCKS - 1, end_block)
-        try:
-            yield from yield_range(cur, to_blk)
-        except Exception as e:
-            print(f"  ⚠️  Error in range {cur}-{to_blk}: {str(e)[:100]}")
-            smaller_chunk = max(CHUNK_SIZE_BLOCKS // 4, 100)
-            inner_cur = cur
-            while inner_cur <= to_blk:
-                inner_end = min(inner_cur + smaller_chunk - 1, to_blk)
-                yield from yield_range(inner_cur, inner_end)
-                inner_cur = inner_end + 1
+        yield from yield_range(cur, to_blk)
         cur = to_blk + 1
 
 # ---------------- Checkpoint helpers ----------------
@@ -595,38 +491,42 @@ def load_checkpoint(path: str) -> Optional[Dict[str, Any]]:
 
 def atomic_write_json(path: str, payload: Dict[str, Any]):
     d = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".ckpt_", dir=d, text=True)
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(payload, f, separators=(",", ":"), sort_keys=True)
         os.replace(tmp, path)
     except Exception:
-        try: os.remove(tmp)
-        except Exception: pass
+        Path(tmp).unlink(missing_ok=True)
         raise
 
 def save_checkpoint(path: str, data: Dict[str, Any]): 
     atomic_write_json(path, data)
 
-def pickle_write_chunk(
-    df: pd.DataFrame,
-    root_dir: str,
-    first_block: int,
-    last_block: int,
-) -> str:
-    """
-    Persist a dataframe chunk as a pickled file.
+def check_output(root, checkpoint):
+    directory = Path(root)
+    if checkpoint is None:
+        if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+            raise FileExistsError("Choose an empty output directory or resume its checkpoint")
+        return
+    if checkpoint.get("out_parquet_dir") != root:
+        raise RuntimeError("Checkpoint output directory mismatch")
+    for name in checkpoint["chunks"]:
+        if not (directory / name).is_file():
+            raise RuntimeError("Missing checkpoint chunk")
 
-    Chunk files are named after the block range they cover, making the
-    output deterministic and resume-friendly.
-    """
-    os.makedirs(root_dir, exist_ok=True)
-    chunk_name = f"blocks_{first_block}_{last_block}.pkl"
-    out_path = os.path.join(root_dir, chunk_name)
-    if os.path.exists(out_path):
-        os.remove(out_path)
-    df.to_pickle(out_path, compression=None, protocol=pickle.HIGHEST_PROTOCOL)
-    return out_path
+
+def merge_chunks(root, checkpoint):
+    paths = [Path(root) / name for name in checkpoint["chunks"]]
+    if not paths:
+        if checkpoint["events_written"]:
+            raise RuntimeError("Missing checkpoint chunks")
+        return pd.DataFrame()
+    df = pd.concat([read_events(p, pool=checkpoint["pool"], source=checkpoint["version"].split("_")[0]) for p in paths], ignore_index=True)
+    if len(df) != checkpoint["events_written"] or df.duplicated(["blockNumber", "logIndex"]).any():
+        raise RuntimeError("Inconsistent checkpoint rows")
+    return df
 
 # ---------------- Virtual balances ----------------
 def virt_x(L, sP): return (int(L) * Q96) // int(sP) if sP else None
@@ -639,12 +539,12 @@ def process_logs_parallel(logs_chunks: List[List], start_block: int, end_block: 
     def process_chunk(logs):
         rows = []
         for log in logs:
-            topic0 = log["topics"][0].hex()
+            topic0 = Web3.to_hex(log["topics"][0])
             bn = log["blockNumber"]
             ts = block_ts(bn)
             if ts < START_TS or ts > END_TS:
                 continue
-            txh = log["transactionHash"].hex()
+            txh = Web3.to_hex(log["transactionHash"])
             if topic0 == SWAP_TOPIC0:
                 evt = get_event_data(w3.codec, SwapEvent._get_event_abi(), log)
                 a = evt["args"]
@@ -797,7 +697,7 @@ def process_window(from_block: int, to_block: int,
         row["y_after"] = virt_y(curL, curSP)
         row["price"] = compute_price_value(row)
 
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(rows, dtype=object)
     return {
         "df_chunk": df,
         "new_cur_L": curL,
@@ -808,166 +708,219 @@ def process_window(from_block: int, to_block: int,
         "n_rows": len(df),
     }
 
-# ---------------- Main execution ----------------
-print(f"Starting data fetch for pool {POOL_ADDR}")
-print(f"Date range: {pd.to_datetime(START_TS, unit='s')} to {pd.to_datetime(END_TS, unit='s')}")
-print(f"Block range: {START_BLOCK} to {END_BLOCK} (~{END_BLOCK - START_BLOCK:,} blocks)")
-print(f"Settings: CHUNK_SIZE={CHUNK_SIZE_BLOCKS}, WORKERS={PARALLEL_WORKERS}, SKIP_GAS={SKIP_GAS_DATA}")
+w3 = POOL = CHUNK_SIZE_BLOCKS = None
 
-ckpt = load_checkpoint(CHECKPOINT_PATH)
-fresh = True
 
-if ckpt:
-    ok = (
-        ckpt.get("pool") == POOL_ADDR
-        and ckpt.get("start_ts") == START_TS
-        and ckpt.get("end_ts") == END_TS
-        and ckpt.get("start_block") == START_BLOCK
-        and ckpt.get("end_block") == END_BLOCK
-    )
-    if ok:
-        from_block = int(ckpt["next_from_block"])
-        cur_L = int(ckpt["cur_L"])
-        cur_sqrt = int(ckpt["cur_sqrt"])
-        cur_tick = int(ckpt["cur_tick"])
-        fresh = False
-        print(f"Resuming from block {from_block} (state: L={cur_L}, sP={cur_sqrt}, tick={cur_tick})")
+def run_harvester():
+    global w3, POOL, CHUNK_SIZE_BLOCKS, PARALLEL_WORKERS, BATCH_RECEIPT_SIZE
+    global START_TS, END_TS, SKIP_GAS_DATA, COMPUTE_PRICE, TOKEN0_DECIMALS, TOKEN1_DECIMALS
+    global SwapEvent, MintEvent, BurnEvent
+    for cache in (_block_cache, _ts_cache, _tx_cache, _rcpt_cache):
+        cache.clear()
+    CONFIG = load_config(CONFIG_PATH)
+
+    JSON_RPC_URLS: List[str] = [str(url).strip() for url in CONFIG["json_rpc_urls"] if str(url).strip()]
+    if not JSON_RPC_URLS:
+        raise ValueError("No valid RPC URLs provided in configuration.")
+    JSON_RPC_LINE = " ".join(JSON_RPC_URLS)
+
+    POOL_ADDR = Web3.to_checksum_address(CONFIG["pool_addr"]).lower()
+    START_TS = CONFIG["start_ts"]
+    END_TS = CONFIG["end_ts"]
+    CHUNK_SIZE_BLOCKS = int(CONFIG["chunk_size_blocks"])
+    PARALLEL_WORKERS = int(CONFIG["parallel_workers"])
+    BATCH_RECEIPT_SIZE = int(CONFIG["batch_receipt_size"])
+    if min(CHUNK_SIZE_BLOCKS, PARALLEL_WORKERS, BATCH_RECEIPT_SIZE) <= 0:
+        raise ValueError("Chunk, worker and batch sizes must be positive")
+    CHECKPOINT_PATH = CONFIG["checkpoint_path"]
+
+    raw_out_dir = str(CONFIG["out_dir"])
+    OUT_DIR = raw_out_dir.format(pool=POOL_ADDR)
+    SKIP_GAS_DATA = bool(CONFIG["skip_gas_data"])
+    COMPUTE_PRICE = bool(CONFIG.get("compute_price_column", True))
+
+    # Ensure base output directory ancestor exists upfront.
+    out_parent = os.path.abspath(os.path.join(OUT_DIR, os.pardir))
+    os.makedirs(out_parent, exist_ok=True)
+
+    # ---------------- Setup ----------------
+    w3 = create_multi_provider_web3(JSON_RPC_LINE, request_kwargs={"timeout": 60.0})
+    POOL = Web3.to_checksum_address(POOL_ADDR)
+
+    if COMPUTE_PRICE:
+        TOKEN0_DECIMALS, TOKEN1_DECIMALS = fetch_token_decimals(POOL)
     else:
-        print("Checkpoint params differ. Starting fresh.")
-        ckpt = None
+        TOKEN0_DECIMALS, TOKEN1_DECIMALS = (None, None)
 
-if fresh:
-    from_block = START_BLOCK
-    prev_block = max(from_block - 1, 0)
-    s0 = state_c.functions.slot0().call(block_identifier=prev_block)
-    L0 = int(state_c.functions.liquidity().call(block_identifier=prev_block))
-    cur_sqrt = int(s0[0]); cur_tick = int(s0[1]); cur_L = int(L0)
-    
-    if os.path.isdir(OUT_DIR):
-        print(f"Removing previous output directory {OUT_DIR}")
-        shutil.rmtree(OUT_DIR)
-    elif os.path.exists(OUT_DIR):
-        print(f"Removing previous output file {OUT_DIR}")
-        os.remove(OUT_DIR)
-    
-    ckpt = {
-        "pool": POOL_ADDR,
-        "start_ts": START_TS,
-        "end_ts": END_TS,
-        "start_block": START_BLOCK,
-        "end_block": END_BLOCK,
-        "next_from_block": from_block,
-        "cur_L": cur_L,
-        "cur_sqrt": cur_sqrt,
-        "cur_tick": cur_tick,
-        "events_written": 0,
-        "last_event_block": None,
-        "out_pickle_dir": OUT_DIR,
-    }
-    save_checkpoint(CHECKPOINT_PATH, ckpt)
-    print(f"Initial state at block {prev_block}: L={cur_L}, sP={cur_sqrt}, tick={cur_tick}")
 
-# Progress tracking
-import datetime
-start_time = time.time()
-initial_block = from_block
-total_blocks = END_BLOCK - START_BLOCK + 1
+    START_TS = to_unix(START_TS)
+    END_TS   = to_unix(END_TS)
+    if END_TS < START_TS:
+        raise ValueError("END_TS must be >= START_TS")
 
-while from_block <= END_BLOCK:
-    to_block = min(from_block + CHUNK_SIZE_BLOCKS - 1, END_BLOCK)
-    
-    blocks_done = from_block - initial_block
-    pct_done = (blocks_done / total_blocks) * 100 if total_blocks > 0 else 0
-    elapsed = time.time() - start_time
-    if blocks_done > 0:
-        rate = blocks_done / elapsed
-        eta = (total_blocks - blocks_done) / rate if rate > 0 else 0
-        eta_str = str(datetime.timedelta(seconds=int(eta)))
-        print(f"\n[{pct_done:.1f}%] Processing blocks [{from_block:,}, {to_block:,}] "
-              f"(Rate: {rate:.0f} blocks/s, ETA: {eta_str})")
-    else:
-        print(f"\nProcessing blocks [{from_block:,}, {to_block:,}].")
-    
-    result = process_window(from_block, to_block, cur_L, cur_sqrt, cur_tick)
-    df_chunk = result["df_chunk"]
-    n_rows = result["n_rows"]
-    
-    cur_L = result["new_cur_L"]
-    cur_sqrt = result["new_cur_sqrt"]
-    cur_tick = result["new_cur_tick"]
-    
-    if n_rows > 0:
-        chunk_path = pickle_write_chunk(
-            df_chunk,
-            OUT_DIR,
-            result["first_event_block"],
-            result["last_event_block"],
+    # ---------------- ABIs ----------------
+    contract = w3.eth.contract(address=POOL, abi=[SWAP_EVENT_ABI, MINT_EVENT_ABI, BURN_EVENT_ABI])
+    state_c  = w3.eth.contract(address=POOL, abi=POOL_STATE_ABI)
+
+    SwapEvent = contract.events.Swap
+    MintEvent = contract.events.Mint
+    BurnEvent = contract.events.Burn
+
+    START_BLOCK = block_for_timestamp(START_TS, "start")
+    END_BLOCK   = block_for_timestamp(END_TS,   "end")
+
+    # ---------------- Metadata caches ----------------
+    # ---------------- Main execution ----------------
+    print(f"Starting data fetch for pool {POOL_ADDR}")
+    print(f"Date range: {pd.to_datetime(START_TS, unit='s')} to {pd.to_datetime(END_TS, unit='s')}")
+    print(f"Block range: {START_BLOCK} to {END_BLOCK} ({END_BLOCK - START_BLOCK + 1:,} blocks)")
+    print(f"Settings: CHUNK_SIZE={CHUNK_SIZE_BLOCKS}, WORKERS={PARALLEL_WORKERS}, SKIP_GAS={SKIP_GAS_DATA}")
+
+    ckpt = load_checkpoint(CHECKPOINT_PATH)
+    merged_path = Path("data") / f"{POOL_ADDR}.parquet"
+    if ckpt is None and merged_path.exists():
+        raise FileExistsError(f"Existing dataset: {merged_path}. Use a fresh working directory.")
+    fresh = True
+    settings = [CHUNK_SIZE_BLOCKS, SKIP_GAS_DATA, COMPUTE_PRICE]
+
+    if START_BLOCK > END_BLOCK:
+        return
+    if ckpt is not None:
+        ok = (
+            ckpt.get("version") == "rpc_v3"
+            and ckpt.get("settings") == settings
+            and ckpt.get("pool") == POOL_ADDR
+            and ckpt.get("start_ts") == START_TS
+            and ckpt.get("end_ts") == END_TS
+            and ckpt.get("start_block") == START_BLOCK
+            and ckpt.get("end_block") == END_BLOCK
         )
-        ckpt.update({
-            "cur_L": cur_L,
-            "cur_sqrt": cur_sqrt,
-            "cur_tick": cur_tick,
-            "events_written": int(ckpt.get("events_written", 0)) + n_rows,
-            "last_event_block": result["last_event_block"],
-            "next_from_block": to_block + 1,
-        })
-        save_checkpoint(CHECKPOINT_PATH, ckpt)
-        print(
-            f"  ✓ Wrote {n_rows} rows | Last event block: {result['last_event_block']} "
-            f"| Chunk: {chunk_path}"
-        )
-    else:
-        ckpt.update({
-            "cur_L": cur_L,
-            "cur_sqrt": cur_sqrt,
-            "cur_tick": cur_tick,
-            "next_from_block": to_block + 1,
-        })
-        save_checkpoint(CHECKPOINT_PATH, ckpt)
-        print("  ✓ No events in window")
-    
-    from_block = to_block + 1
-
-# Merge chunk files into a single dataset named after the pool address
-chunk_paths = sorted(
-    Path(OUT_DIR).glob("blocks_*_*.pkl"),
-    key=lambda p: tuple(int(part) if part.lstrip("-").isdigit() else 0 for part in p.stem.split("_")[1:3]),
-)
-
-if chunk_paths:
-    print("\n🔗 Merging chunk files into consolidated pickle…")
-    total_rows = 0
-    combined_df: Optional[pd.DataFrame] = None
-    for chunk_path in chunk_paths:
-        df_chunk = pd.read_pickle(chunk_path)
-        total_rows += len(df_chunk)
-        if combined_df is None:
-            combined_df = df_chunk
+        if ok:
+            from_block = int(ckpt["next_from_block"])
+            cur_L = int(ckpt["cur_L"])
+            cur_sqrt = int(ckpt["cur_sqrt"])
+            cur_tick = int(ckpt["cur_tick"])
+            fresh = False
+            print(f"Resuming from block {from_block} (state: L={cur_L}, sP={cur_sqrt}, tick={cur_tick})")
         else:
-            combined_df = pd.concat([combined_df, df_chunk], ignore_index=True)
-    if combined_df is None:
-        combined_df = pd.DataFrame()
-    if COMPUTE_PRICE and ("price" not in combined_df.columns or combined_df["price"].isna().all()):
-        combined_df["price"] = derive_price_series(combined_df)
-    merged_dir = Path("data")
-    merged_dir.mkdir(parents=True, exist_ok=True)
-    merged_path = merged_dir / f"{POOL_ADDR}.pkl"
-    combined_df.to_pickle(
-        merged_path,
-        compression=None,
-        protocol=pickle.HIGHEST_PROTOCOL,
-    )
-    print(f"  ✓ Combined {total_rows:,} rows → {merged_path}")
-else:
-    print("\n⚠️  No chunk files found to merge into a consolidated pickle.")
+            raise RuntimeError("Incompatible RPC checkpoint; use new paths")
 
-# Final summary
-elapsed_total = time.time() - start_time
-print(f"\n{'='*60}")
-print(f"✅ COMPLETED!")
-print(f"Time range: {pd.to_datetime(START_TS, unit='s')} to {pd.to_datetime(END_TS, unit='s')}")
-print(f"Total events written: {ckpt.get('events_written', 0):,}")
-print(f"Output directory: {OUT_DIR}")
-print(f"Total time: {str(datetime.timedelta(seconds=int(elapsed_total)))}")
-print(f"Average rate: {total_blocks/elapsed_total:.0f} blocks/second")
-print(f"{'='*60}")
+    check_output(OUT_DIR, ckpt)
+
+    if fresh:
+        from_block = START_BLOCK
+        prev_block = max(from_block - 1, 0)
+        s0 = state_c.functions.slot0().call(block_identifier=prev_block)
+        L0 = int(state_c.functions.liquidity().call(block_identifier=prev_block))
+        cur_sqrt, cur_tick, cur_L = int(s0[0]), int(s0[1]), int(L0)
+
+        ckpt = {
+            "version": "rpc_v3", "settings": settings, "chunks": [],
+            "pool": POOL_ADDR,
+            "start_ts": START_TS,
+            "end_ts": END_TS,
+            "start_block": START_BLOCK,
+            "end_block": END_BLOCK,
+            "next_from_block": from_block,
+            "cur_L": cur_L,
+            "cur_sqrt": cur_sqrt,
+            "cur_tick": cur_tick,
+            "events_written": 0,
+            "last_event_block": None,
+            "out_parquet_dir": OUT_DIR,
+        }
+        save_checkpoint(CHECKPOINT_PATH, ckpt)
+        print(f"Initial state at block {prev_block}: L={cur_L}, sP={cur_sqrt}, tick={cur_tick}")
+
+    # Progress tracking
+    import datetime
+    start_time = time.time()
+    initial_block = from_block
+    total_blocks = END_BLOCK - START_BLOCK + 1
+
+    while from_block <= END_BLOCK:
+        to_block = min(from_block + CHUNK_SIZE_BLOCKS - 1, END_BLOCK)
+
+        blocks_done = from_block - initial_block
+        pct_done = (blocks_done / total_blocks) * 100 if total_blocks > 0 else 0
+        elapsed = time.time() - start_time
+        if blocks_done > 0:
+            rate = blocks_done / elapsed
+            eta = (total_blocks - blocks_done) / rate if rate > 0 else 0
+            eta_str = str(datetime.timedelta(seconds=int(eta)))
+            print(f"\n[{pct_done:.1f}%] Processing blocks [{from_block:,}, {to_block:,}] "
+                  f"(Rate: {rate:.0f} blocks/s, ETA: {eta_str})")
+        else:
+            print(f"\nProcessing blocks [{from_block:,}, {to_block:,}].")
+
+        result = process_window(from_block, to_block, cur_L, cur_sqrt, cur_tick)
+        df_chunk = result["df_chunk"]
+        n_rows = result["n_rows"]
+
+        cur_L = result["new_cur_L"]
+        cur_sqrt = result["new_cur_sqrt"]
+        cur_tick = result["new_cur_tick"]
+
+        if n_rows > 0:
+            chunk_path = write_chunk(
+                df_chunk,
+                OUT_DIR,
+                result["first_event_block"],
+                result["last_event_block"], source="rpc", pool=POOL_ADDR,
+            )
+            ckpt["chunks"].append(Path(chunk_path).name)
+            ckpt.update({
+                "cur_L": cur_L,
+                "cur_sqrt": cur_sqrt,
+                "cur_tick": cur_tick,
+                "events_written": int(ckpt.get("events_written", 0)) + n_rows,
+                "last_event_block": result["last_event_block"],
+                "next_from_block": to_block + 1,
+            })
+            save_checkpoint(CHECKPOINT_PATH, ckpt)
+            print(
+                f"  ✓ Wrote {n_rows} rows | Last event block: {result['last_event_block']} "
+                f"| Chunk: {chunk_path}"
+            )
+        else:
+            ckpt.update({
+                "cur_L": cur_L,
+                "cur_sqrt": cur_sqrt,
+                "cur_tick": cur_tick,
+                "next_from_block": to_block + 1,
+            })
+            save_checkpoint(CHECKPOINT_PATH, ckpt)
+            print("  ✓ No events in window")
+
+        from_block = to_block + 1
+
+    # Merge chunk files into a single dataset named after the pool address
+    combined_df = merge_chunks(OUT_DIR, ckpt)
+    total_rows = len(combined_df)
+    if total_rows:
+        if COMPUTE_PRICE and ("price" not in combined_df.columns or combined_df["price"].isna().all()):
+            combined_df["price"] = derive_price_series(combined_df)
+        merged_path.parent.mkdir(parents=True, exist_ok=True)
+        write_events(combined_df, merged_path, source="rpc", pool=POOL_ADDR)
+        print(f"  ✓ Combined {total_rows:,} rows → {merged_path}")
+    else:
+        print("\n⚠️  No chunk files found to merge into a consolidated Parquet file.")
+
+    # Final summary
+    elapsed_total = time.time() - start_time
+    print(f"\n{'='*60}")
+    print("✅ COMPLETED!")
+    print(f"Time range: {pd.to_datetime(START_TS, unit='s')} to {pd.to_datetime(END_TS, unit='s')}")
+    print(f"Total events written: {ckpt.get('events_written', 0):,}")
+    print(f"Output directory: {OUT_DIR}")
+    print(f"Total time: {str(datetime.timedelta(seconds=int(elapsed_total)))}")
+    print(f"Average rate: {total_blocks/elapsed_total:.0f} blocks/second")
+    print(f"{'='*60}")
+
+
+def main():
+    run_harvester()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,143 +1,64 @@
-# Uniswap v3 Data Downloader
+# Univ3 Fetcher
 
-![Data example](docs/assets/example_data.png)
-![Liquidity profile animation](docs/assets/liquidity_profile.gif)
+Reconstruct a Uniswap v3 pool **event by event** on Ethereum. Download swaps, mints and burns, inspect active liquidity before and after each log, and export the ordered series to Parquet. Use Python or the local Streamlit app.
 
+**2.0 beta · Python 3.11 · [GNU General Public License v3](LICENSE)**
 
-## Highlights
-- **Guided runs:** Streamlit UI wires up configs for you (subgraph URL, multi-RPC list, pool preset/custom address, time window, column selection, destination folder).
-- **Resilient harvesting:** Subgraph-first collector chunks, checkpoints, enriches with pool state/price, and only hits RPC when it must (receipts, fallback liquidity, optional gas stats).
-- **Liquidity profiles:** Event-aware snapshotter captures historical ticks, builds big-int-safe profiles, and exports GIFs so you can eyeball liquidity shifts in seconds.
-- **Neat artifacts:** Every run bundles configs, logs, raw chunks, merged pickles, manifests, and GIFs under a slugged folder so experiments stay reproducible.
+![Five USDC/WETH events: active liquidity rises at a mint, remains high for one swap and returns to its previous level at a burn.](docs/assets/event-window.png)
 
-## Quick start
+In block 16,329,755, a mint brought active liquidity to **38.4 times** its previous level. A swap followed, then a burn restored the previous level before the next swap. Comparing only the start and end of the block would miss the change. All four logs have the same timestamp; their log indices give the order.
 
-1. **Streamlit data fetcher**
-   ```bash
-   PYTHONPATH=$PWD streamlit run univ3_fetcher/ui/streamlit_app.py
-   ```
-   - Enter your Uniswap v3 subgraph endpoint plus one or more HTTPS JSON-RPC URLs.
-   - Pick a pool (preset or custom address), choose the UTC window, and select the columns you need (gas columns toggle receipt lookups).
-   - Hit “Start download” to stream logs and collect artifacts under `downloads/<pool+window_slug>/`.
+## Try it without a provider
 
-2. **Liquidity profile animator**
-   ```bash
-   python -m univ3_fetcher.core.liquidity.animator
-   # or python scripts/liquidity_animator.py
-   ```
-   - Edit `univ3_fetcher/config/default_configs/liquidity_config.yml` (or set `LIQUIDITY_CONFIG_PATH`) with your pool, time range, sampling cadence, and endpoints.
-   - The script resolves blocks, fetches tick snapshots, then renders an animated GIF under `runs/pool_<addr_prefix>/`.
-
-## Prerequisites & expectations
-- Python **3.11** (the `eth_defi` dependency is 3.11-only today). Use `venv`, Conda, or pyenv to pin it.
-- Bring your own **Uniswap v3 subgraph URL** (hosted service or Gateway) and **HTTPS JSON-RPC endpoints** (multiple URLs = better resiliency).
-- Ethereum **mainnet only** right now.
-- Runtime guidance: a single-day window with swaps-only columns typically finishes in 5–10 minutes; selecting gas metadata or multi-month windows can stretch to an hour+. Liquidity GIFs reuse cached manifests/tick files after the first run, but the first full build may take several minutes depending on snapshot count.
-
----
-
-## Features
-- Streamlit configurator covering subgraph endpoint, multiple HTTPS RPC URLs, pool presets/custom pools, time windows, destination paths, and advanced performance knobs.
-- Subgraph-first event harvester with resilience features: automatic chunking, resumable checkpoints, retry/backoff for receipts, and derived price plus before/after pool state fields.
-- Real-time log streaming in the app plus organized run artifacts (configs, logs, raw chunk pickles, merged output, metadata JSON).
-- Selective gas and transaction metadata retrieval—receipts are only fetched when you opt into gas columns.
-- Standalone liquidity profile animator (`python -m univ3_fetcher.core.liquidity.animator`) that turns historical tick snapshots into GIFs with progress bars and resume support.
-
-## Requirements
-- Python 3.11.x (the on-chain dependency `web3-ethereum-defi` — imported as `eth_defi` — does not yet publish wheels for 3.12+).
-- Recommended: virtual environment (venv, Conda, etc.).
-- Install dependencies from `requirements.txt`.
-
-### Installation
-
-You can set up the environment using either `venv` or Conda:
-
-<details>
-<summary><strong>Using venv</strong></summary>
+From the directory containing this beta's `setup.py`, in Bash:
 
 ```bash
-git clone https://github.com/DanieleMDiNosse/Univ3_fetcher.git
-cd Univ3_fetcher
-python3.11 -m venv .venv  # ensure Python 3.11 is available (pyenv works too)
+python3.11 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install .
+mkdir offline-example && cd offline-example
+univ3 demo
 ```
-</details>
 
-<details>
-<summary><strong>Using Conda</strong></summary>
+On Windows, use `py -3.11 -m venv .venv` and activate with `.venv\Scripts\Activate.ps1` in PowerShell. Installation downloads dependencies; the demo itself needs no network, wallet or key. It writes `sample.parquet` with five historical events from the USDC (USD Coin) / WETH (Wrapped Ether) pool, using a subset of the full download columns.
+
+```python
+from univ3_fetcher.core.event_store import read_events
+
+events = read_events('sample.parquet', source='rpc')
+print(events[['blockNumber', 'logIndex', 'eventType', 'L_before', 'L_after']])
+```
+
+Use `read_events` for exact integers. Raw Parquet stores large integers as decimal strings to avoid rounding. **The two sources use different amount units.** See [data definitions and validation](docs/VALIDATION.md) before combining them.
+
+## Download the same interval
+
+Use an Ethereum mainnet archive node that serves historical state and logs. A remote procedure call (RPC) endpoint is sufficient for the direct route. For either route, set `ETH_RPC_URL` in the environment. This Bash prompt keeps the endpoint out of shell history:
 
 ```bash
-git clone https://github.com/DanieleMDiNosse/Univ3_fetcher.git
-cd Univ3_fetcher
-conda create -n univ3_fetcher python=3.11
-conda activate univ3_fetcher
-pip install --upgrade pip
-pip install -r requirements.txt
+read -rsp 'Ethereum archive endpoint: ' ETH_RPC_URL; printf '\n'
+export ETH_RPC_URL
+mkdir direct && (cd direct && univ3 init && univ3-fetch-rpc)
 ```
-</details>
 
-## Running the Streamlit App
-1. Activate your environment and start Streamlit (ensure the repo root is on `PYTHONPATH`):
-   ```bash
-   PYTHONPATH=$PWD streamlit run univ3_fetcher/ui/streamlit_app.py
-   ```
-   *(On Windows PowerShell use `setx PYTHONPATH %CD%` for the session or prefix the command with `$env:PYTHONPATH=(Get-Location)`.)*
-2. Provide the Uniswap v3 subgraph endpoint (The Graph hosted service or your Gateway URL).
-3. Enter one or more HTTPS JSON-RPC URLs. Multiple endpoints improve reliability because the fetcher uses `web3-ethereum-defi`'s multi-provider client.
-4. Pick a pool preset or input a custom pool address. Presets automatically surface known Uniswap v3 pools and token metadata.
-5. Choose the UTC start/end date and time. The app validates that the end time is after the start time.
-6. Select the columns to keep in the merged dataset. Selecting any gas column enables transaction receipt lookups (slower but richer data).
-7. Set a destination folder; each run creates a unique slugged subdirectory with config, logs, outputs, and metadata.
-8. Fine-tune advanced parameters if needed:
-   - **Chunk size (blocks)** / **parallel workers**: legacy RPC fetcher controls that remain useful when falling back to on-chain logs.
-   - **Batch size for metadata RPC**: how many receipts/origins are fetched per batch.
-   - **Subgraph page size** and **chunk events**: tune how many events are requested and buffered per GraphQL query.
-9. Click **Start download**. The UI streams the harvesting logs, shows progress, and surfaces any errors.
-
-After a successful run, the final directory (inside `downloads/` by default) contains:
-- `config/data_fetch_config.yml`: exact parameters used.
-- `logs/data_fetch.log`: full stdout from the subgraph harvester.
-- `outputs/chunks/<pool>/`: raw chunk pickles emitted by the harvester.
-- `outputs/merged/<pool>.pkl`: filtered dataset matching your column choices.
-- `metadata.json`: summary metadata (pool label, time range, row counts, artifact paths).
-
-## CLI Harvesters
-
-### Subgraph harvester (default)
-The Streamlit app invokes this module under the hood, and you can call it directly if you prefer automation:
+To use **The Graph** instead, also set `THEGRAPH_API_KEY`. The subgraph route still needs the node for initial state and receipts, even with gas enrichment off. Use a separate directory so the checkpoints and output names cannot collide.
 
 ```bash
-python -m univ3_fetcher.core.harvesters.subgraph_harvester
+read -rsp 'The Graph key: ' THEGRAPH_API_KEY; printf '\n'
+export THEGRAPH_API_KEY
+mkdir indexed && (cd indexed && univ3 init && univ3-fetch-subgraph)
 ```
 
-By default it reads `data_fetch_config.yml`; override the path with `DATA_FETCH_CONFIG_PATH`. Key config fields include `graph_url`, `json_rpc_urls`, `pool_addr`, `start_ts`, `end_ts`, `subgraph_page_size`, `chunk_events`, `batch_receipt_size`, `checkpoint_path`, `out_dir`, `skip_gas_data`, and `compute_price_column`. The harvester checkpoints progress and can be restarted safely with the same config.
+`univ3 init` creates `data_fetch_config.yml` without overwriting an existing file. The template selects 4 January 2023, 00:10:47–00:10:59 Coordinated Universal Time (UTC), **both endpoints included**. For a different interval, initialize a new folder, edit `start_ts` and `end_ts` (Unix seconds), and keep `pool_addr` quoted. Choose a pool already initialized before the first block.
 
-### Legacy RPC-only harvester
-The original RPC-first pipeline remains available for environments where the subgraph cannot be reached. It shares most configuration keys with the subgraph variant but relies on `chunk_size_blocks`/`parallel_workers` instead of `subgraph_page_size`/`chunk_events`.
+- **Result:** `data/<pool>.parquet` under the command's working directory for a nonempty run. The template keeps chunks under `data/univ3_<pool>/` and progress in `data/event_checkpoint.json`.
+- **Resume:** rerun the same download command in the same directory with the original settings and files. Do not mix sources or reuse a checkpoint from version 1. Use `--config PATH` to select a different configuration file, not to change the working directory.
+- **Large downloads:** begin with a small finalized window. Provider limits and historical coverage vary. The final merge loads the chunks into memory; split large requests into disjoint windows.
 
-```bash
-python -m univ3_fetcher.core.harvesters.rpc_harvester
-```
+## Explore locally
 
-## Liquidity Profile Animator
-- `univ3_fetcher.core.liquidity.animator` consumes `liquidity_config.yml` (override with `LIQUIDITY_CONFIG_PATH`) to build an animated GIF of the pool's liquidity over time.
-- The config supports both subgraph-powered runs (`use_subgraph: true`) and offline CSV replays. Required keys include `pool_id`, `start_ts`, `end_ts`, `step_seconds`, pagination limits, and output paths.
-- Run it with:
+`univ3-streamlit` opens the local app. In **Data Fetcher**, enter the node endpoints in the masked field, separated by spaces. Leave the subgraph field blank to use the standard gateway with `THEGRAPH_API_KEY`. With the default destination, the merged export goes to `downloads/<run>/outputs/merged/<pool>.parquet`. Use the command line for resumable jobs.
 
-```bash
-python -m univ3_fetcher.core.liquidity.animator
-```
+**Liquidity Visualization** plots a sampled liquidity profile. For the command-line equivalent, run `univ3 init liquidity` and then `univ3-liquidity`. The online template uses both providers and samples every 15 minutes during the first hour of 1 January 2023 UTC. Unlike event downloads, snapshots **exclude** the end time. The animation goes to `runs/pool_<address>/liquidity_profile.gif`. See [offline snapshots and project layout](STRUCTURE.md) for local input files and test commands.
 
-- Each execution writes checkpoints, intermediate CSV/parquet artifacts, and the final GIF under `runs/<timestamped_folder>/`.
-
-## Tips
-- RPC nodes may rate limit large requests. Supplying multiple URLs and modest chunk sizes improves reliability.
-- Balance `subgraph_page_size` and `chunk_events` to fit your memory budget while keeping API calls efficient.
-- Gas columns (`gasUsed`, `gasPrice`, `effectiveGasPrice`) require transaction receipts, which significantly i ncrease runtime—only enable them when needed.
-- Re-run failed harvests with the same config to resume from the latest checkpoint instead of starting over.
-- The combined pickle saved under `data/<pool>.pkl` (if present) is reused to speed up repeated runs; clear it if you want a fresh aggregation.
-- For the liquidity animator, start with a narrower time range to validate your config before rendering long animations.
-
-Happy data fetching!
+When finished, clear the session variables with `unset ETH_RPC_URL THEGRAPH_API_KEY`. Keep credentials and historical run folders private. See [security guidance](SECURITY.md) and [what changed in the beta](CHANGELOG.md).
