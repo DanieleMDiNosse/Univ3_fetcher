@@ -15,8 +15,8 @@ pip install requests pandas numpy matplotlib pillow tqdm pyarrow
 
 Env vars (recommended)
 ----------------------
-export SUBGRAPH="https://gateway.thegraph.com/api/<KEY>/subgraphs/id/<UNISWAP_V3_SUBGRAPH_ID>"
-export ETH_RPC_URL="https://eth-mainnet.g.alchemy.com/v2/<YOUR_KEY>"  # or Infura/your node
+export SUBGRAPH="<YOUR_SUBGRAPH_URL>"
+export ETH_RPC_URL="<YOUR_RPC_URL>"  # or Infura/your node
 export POOL_ID="0x..."  # optional, overrides default pool below
 export OUT_DIR="runs"   # optional base dir for checkpoints/runs
 """
@@ -811,7 +811,6 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                                 "symbol0": pool["token0"]["symbol"],
                                 "symbol1": pool["token1"]["symbol"],
                                 "pool_id": pool_id,
-                                "subgraph": SUBGRAPH,
                                 "start_ts": START_TIMESTAMP,
                                 "end_ts": END_TIMESTAMP,
                                 "step_s": STEP_SECONDS,
@@ -978,7 +977,6 @@ def fetch_and_checkpoint(pool_id: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                     "symbol0": latest_pool["token0"]["symbol"],
                     "symbol1": latest_pool["token1"]["symbol"],
                     "pool_id": pool_id,
-                    "subgraph": SUBGRAPH,
                     "start_ts": START_TIMESTAMP,
                     "end_ts": END_TIMESTAMP,
                     "step_s": STEP_SECONDS,

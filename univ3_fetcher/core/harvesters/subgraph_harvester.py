@@ -65,11 +65,8 @@ else:
     CONFIG_PATH = str(_repo_root / "data_fetch_config.yml")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "graph_url": "https://api.thegraph.com/subgraphs/name/uniswap/uniswap-v3",
-    "json_rpc_urls": [
-        "https://eth.llamarpc.com",
-        "https://mainnet.infura.io/v3/YOUR_KEY",
-    ],
+    "graph_url": "",
+    "json_rpc_urls": [],
     "pool_addr": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
     "start_ts": "2023-01-01T00:00:00Z",
     "end_ts": "2023-01-01T23:59:59Z",
@@ -719,7 +716,6 @@ def run_harvester():
         ckpt = {
         "version": "subgraph_first_v1",
         "pool": POOL_ADDR,
-        "graph_url": GRAPH_URL,
         "start_ts": START_TS,
         "end_ts": END_TS,
         "first_window_block": first_window_block,

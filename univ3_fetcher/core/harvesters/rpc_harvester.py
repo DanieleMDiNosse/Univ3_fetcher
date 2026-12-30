@@ -111,10 +111,7 @@ from univ3_fetcher.core.utils import sqrtPriceX96_to_price
 CONFIG_PATH = os.environ.get("DATA_FETCH_CONFIG_PATH", "parameters_yml/data_fetch_config.yml")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "json_rpc_urls": [
-        "https://eth.llamarpc.com/sk_llama_252714c1e64c9873e3b21ff94d7f1a3f",
-        "https://mainnet.infura.io/v3/5f38fb376e0548c8a828112252a6a588",
-    ],
+    "json_rpc_urls": [],
     "pool_addr": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
     "start_ts": "2023-01-01T00:00:00Z",
     "end_ts": "2023-01-01T2:59:59Z",

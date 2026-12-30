@@ -220,3 +220,13 @@ __marimo__/
 # personal configs
 personal_conf_liquidity.yml
 personal_conf_data.yml
+data_fetch_config.yml
+liquidity_config.yml
+!univ3_fetcher/config/default_configs/data_fetch_config.yml
+!univ3_fetcher/config/default_configs/liquidity_config.yml
+
+# Local harvests and animation caches can contain historical endpoint URLs.
+/data/
+/runs/
+univ3_checkpoint.json
+.streamlit/secrets.toml

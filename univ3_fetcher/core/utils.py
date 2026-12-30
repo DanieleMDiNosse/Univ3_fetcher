@@ -278,8 +278,8 @@ def load_pool_mev(pool_address: str, manual_path: Optional[Path], base_dir: Path
     df["pool_address"] = pool_address
     return df
 
-def data_loader(pool_address, reverse_token_order=True, rpc_url='https://eth.llamarpc.com/sk_llama_f4a74110d652ea9d6ed4eb7491d7bb7d'):
-    token0, decimals0, token1, decimals1, fee_rate = get_token_names_and_fee(pool_address, rpc_url='https://eth.llamarpc.com/sk_llama_f4a74110d652ea9d6ed4eb7491d7bb7d', verbose=True)
+def data_loader(pool_address, reverse_token_order=True, rpc_url=None):
+    token0, decimals0, token1, decimals1, fee_rate = get_token_names_and_fee(pool_address, rpc_url=rpc_url, verbose=True)
     print(f'Token0: {token0}, Decimals0: {decimals0}, Token1: {token1}, Decimals1: {decimals1}, Fee: {fee_rate}, Reverse: {reverse_token_order}')
     paths_processed_data = f'data/{pool_address}/uniswap-v3-{token0}_{token1}_{fee_rate}_processed_.pkl'
     all_exist = os.path.exists(paths_processed_data)
@@ -360,9 +360,12 @@ def data_loader(pool_address, reverse_token_order=True, rpc_url='https://eth.lla
 
     return all_events, mints, burns, swaps
 
-def get_token_names_and_fee(pool_address, rpc_url='https://mainnet.infura.io/v3/5f38fb376e0548c8a828112252a6a588', verbose=False):
+def get_token_names_and_fee(pool_address, rpc_url=None, verbose=False):
     if verbose: print('Fetching token names and fee...')
     # Initialize Web3
+    rpc_url = rpc_url or os.environ.get("ETH_RPC_URL")
+    if not rpc_url:
+        raise ValueError("Provide rpc_url or set ETH_RPC_URL")
     web3 = Web3(Web3.HTTPProvider(rpc_url))
 
     # Convert to checksum address

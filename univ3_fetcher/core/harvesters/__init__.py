@@ -1,12 +1,13 @@
-"""
-Data harvesting modules for Uniswap v3 pools.
-"""
+"""Importing this package must never start a network download."""
 
-from univ3_fetcher.core.harvesters.subgraph_harvester import main as subgraph_main
-from univ3_fetcher.core.harvesters.rpc_harvester import main as rpc_main
+__all__ = ["subgraph_main", "rpc_main"]
 
-__all__ = [
-    "subgraph_main",
-    "rpc_main",
-]
 
+def subgraph_main():
+    from .subgraph_harvester import main
+    return main()
+
+
+def rpc_main():
+    from runpy import run_module
+    run_module(__name__ + ".rpc_harvester", run_name="__main__")
